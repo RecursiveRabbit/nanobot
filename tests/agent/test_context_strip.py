@@ -1,5 +1,10 @@
 """Tests for the context-exceeded strip (Evans 2026-10-10): shears, not a
-summary; one strip per session without consent; pause and notify beyond."""
+summary.
+
+No cap on strips (Evans 2026-11-12, reissued 2026-11-14): every pressure
+trip strips, as often as the turn needs. The only guard is stale-not-recent
+— the most recent tool results are the turn's working set and are kept — and
+the only brake is running out of stale tool output to shear."""
 
 from __future__ import annotations
 
@@ -95,7 +100,7 @@ def _session_with_tool_results() -> Session:
     )
 
 
-async def test_strip_replaces_every_tool_result_durably(tmp_path):
+async def test_strip_replaces_every_stale_tool_result_durably(tmp_path):
     loop = _make_loop(tmp_path)
     session = _session_with_tool_results()
     session.provider_state = MagicMock()  # stands in for a ProviderConversationState
@@ -103,7 +108,9 @@ async def test_strip_replaces_every_tool_result_durably(tmp_path):
     session_path = loop.sessions._get_session_path(session.key)
     original_bytes = session_path.read_bytes()
 
-    outcome = await loop._context_strip_for_turn(session, workspace=tmp_path)
+    outcome = await loop._context_strip_for_turn(
+        session, workspace=tmp_path, keep_recent_tool_results=0,
+    )
 
     assert outcome.status == "stripped"
     # The desk's boundary: BEFORE any mutation, a verified full-fidelity
@@ -161,49 +168,109 @@ async def test_strip_is_idempotent_on_placeholders(tmp_path):
     assert CONTEXT_STRIP_METADATA_KEY not in session.metadata
 
 
-async def test_strip_single_run_law_requires_consent(tmp_path):
+async def _append_turn(session: Session, index: int) -> None:
+    """Add one assistant/tool pair, the way a later turn would."""
+    session.messages.extend([
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": f"call-{index}",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": "{}"},
+            }],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": f"call-{index}",
+            "name": "read_file",
+            "content": f"body number {index}",
+        },
+    ])
+
+
+async def test_strip_has_no_cap_across_trips(tmp_path):
+    """Evans 2026-11-12, reissued 2026-11-14: no limit on strips.
+
+    Three pressure trips on one session, three shears, three siblings. The
+    old law would have paused on the second.
+    """
     loop = _make_loop(tmp_path)
     session = _session_with_tool_results()
-    session.metadata[CONTEXT_STRIP_METADATA_KEY] = {
-        "count": 1,
-        "consent_grants": 0,
-        "consent_pending": False,
-    }
+    _persist(session, loop)
+    session_path = loop.sessions._get_session_path(session.key)
 
-    outcome = await loop._context_strip_for_turn(session, workspace=tmp_path)
+    statuses = []
+    for trip in range(3):
+        if trip:
+            await _append_turn(session, trip)
+        outcome = await loop._context_strip_for_turn(
+            session, workspace=tmp_path, keep_recent_tool_results=0,
+        )
+        statuses.append(outcome.status)
 
-    assert outcome.status == "consent_required"
-    assert outcome.reason == "strip-consent-required"
-    # Nothing was stripped; the pause is flagged; the record exists.
-    assert any(
-        "large file body" in str(m.get("content")) for m in session.messages
-    )
+    assert statuses == ["stripped", "stripped", "stripped"]
     meta = session.metadata[CONTEXT_STRIP_METADATA_KEY]
-    assert meta["consent_pending"] is True
-    assert meta["count"] == 1
-    assert outcome.error_file is not None
-    assert outcome.error_file.startswith("./errors/error_")
-    record = tmp_path / "errors" / outcome.error_file.removeprefix("./errors/")
-    assert record.exists()
-    assert "single-run law" in record.read_text()
+    assert meta["count"] == 3
+    assert meta["consent_pending"] is False
+    # Every strip keeps its own record — no shear without a twin.
+    siblings = list(session_path.parent.glob(f"{session_path.name}.pre-strip-*.bak"))
+    assert len(siblings) == 3
 
 
-async def test_strip_consent_grant_releases_one_more(tmp_path):
+async def test_strip_ignores_a_ledger_that_already_has_a_count(tmp_path):
+    """The count is visibility now, not a gate."""
     loop = _make_loop(tmp_path)
     session = _session_with_tool_results()
     session.metadata[CONTEXT_STRIP_METADATA_KEY] = {
-        "count": 1,
-        "consent_grants": 1,
+        "count": 7,
+        "consent_grants": 0,
         "consent_pending": True,
     }
+    _persist(session, loop)
+
+    outcome = await loop._context_strip_for_turn(
+        session, workspace=tmp_path, keep_recent_tool_results=0,
+    )
+
+    assert outcome.status == "stripped"
+    meta = session.metadata[CONTEXT_STRIP_METADATA_KEY]
+    assert meta["count"] == 8
+    assert meta["consent_pending"] is False
+
+
+async def test_strip_keeps_the_working_set(tmp_path):
+    """Stale, not recent: the last N tool results are never sheared."""
+    loop = _make_loop(tmp_path)
+    session = Session(
+        key="websocket:test",
+        messages=[{"role": "user", "content": "walk the repo"}],
+    )
+    for index in range(12):
+        await _append_turn(session, index)
     _persist(session, loop)
 
     outcome = await loop._context_strip_for_turn(session, workspace=tmp_path)
 
     assert outcome.status == "stripped"
-    meta = session.metadata[CONTEXT_STRIP_METADATA_KEY]
-    assert meta["count"] == 2
-    assert meta["consent_pending"] is False
+    assert outcome.stripped == 4
+    assert outcome.kept_recent == 8
+    contents = [m["content"] for m in session.messages if m.get("role") == "tool"]
+    assert contents[:4] == [CONTEXT_STRIP_PLACEHOLDER] * 4
+    assert contents[4:] == [f"body number {index}" for index in range(4, 12)]
+
+
+async def test_strip_with_only_in_flight_results_is_exhausted(tmp_path):
+    """A working set alone is not an overflow the shears can answer."""
+    loop = _make_loop(tmp_path)
+    session = _session_with_tool_results()
+    _persist(session, loop)
+
+    outcome = await loop._context_strip_for_turn(session, workspace=tmp_path)
+
+    assert outcome.status == "consent_required"
+    assert outcome.reason == "strip-exhausted"
+    assert "belongs to this turn" in (outcome.user_notice or "")
 
 
 async def test_strip_exhausted_writes_errors_door_record(tmp_path):
@@ -219,17 +286,19 @@ async def test_strip_exhausted_writes_errors_door_record(tmp_path):
     assert outcome.reason == "strip-exhausted"
     assert outcome.error_file is not None
     record = tmp_path / "errors" / outcome.error_file.removeprefix("./errors/")
-    assert "no unstripped tool results" in record.read_text()
+    assert "no shearable tool results" in record.read_text()
 
 
-async def test_strip_without_workspace_still_reports(tmp_path):
+async def test_strip_without_workspace_still_strips(tmp_path):
     loop = _make_loop(tmp_path)
     session = _session_with_tool_results()
-    session.metadata[CONTEXT_STRIP_METADATA_KEY] = {"count": 1}
+    _persist(session, loop)
 
-    outcome = await loop._context_strip_for_turn(session, workspace=None)
+    outcome = await loop._context_strip_for_turn(
+        session, workspace=None, keep_recent_tool_results=0,
+    )
 
-    assert outcome.status == "consent_required"
+    assert outcome.status == "stripped"
     assert outcome.error_file is None
 
 
@@ -243,7 +312,9 @@ async def test_strip_refused_when_preservation_fails(tmp_path, monkeypatch):
         lambda *args, **kwargs: None,
     )
 
-    outcome = await loop._context_strip_for_turn(session, workspace=tmp_path)
+    outcome = await loop._context_strip_for_turn(
+        session, workspace=tmp_path, keep_recent_tool_results=0,
+    )
 
     assert outcome.status == "refused"
     assert outcome.reason == "preservation-unavailable"
@@ -257,9 +328,10 @@ async def test_strip_refused_when_preservation_fails(tmp_path, monkeypatch):
 
 
 async def test_strip_command_runs_the_shear_now(tmp_path):
-    """Evans 2026-11-10: /strip runs the shear immediately — a deliberate
-    command is consent, so the grant is recorded, the sibling is still
-    required, and the ledger still counts the strip."""
+    """Evans 2026-11-10: /strip runs the shear immediately. Evans 2026-11-14:
+    there is no strip budget to record either — the sibling is still
+    required and the ledger still counts, but a command no longer buys
+    consent, because nothing gates on it."""
     from nanobot.command.builtin import cmd_strip
 
     loop = _make_loop(tmp_path)
@@ -281,8 +353,8 @@ async def test_strip_command_runs_the_shear_now(tmp_path):
     assert tools and all(m["content"] == CONTEXT_STRIP_PLACEHOLDER for m in tools)
     meta = session.metadata[CONTEXT_STRIP_METADATA_KEY]
     assert meta["count"] == 1
-    assert meta["consent_grants"] == 1
     assert meta["consent_pending"] is False
+    assert "consent_grants" not in meta
     assert reply.metadata.get("render_as") == "text"
 
 
@@ -311,7 +383,8 @@ async def test_strip_command_reports_exhausted(tmp_path):
     assert "/compact" in reply.content
 
 
-async def test_strip_again_command_grants_consent(tmp_path):
+async def test_strip_again_command_runs_another_strip(tmp_path):
+    """The grant verb folded into what it always meant: strip again."""
     from nanobot.command.builtin import cmd_strip_again
 
     loop = _make_loop(tmp_path)
@@ -321,9 +394,11 @@ async def test_strip_again_command_grants_consent(tmp_path):
         "consent_grants": 0,
         "consent_pending": True,
     }
+    _persist(session, loop)
     ctx = MagicMock()
     ctx.loop = loop
     ctx.session = session
+    ctx.key = session.key
     ctx.msg.channel = "websocket"
     ctx.msg.chat_id = "test"
     ctx.msg.metadata = {}
@@ -331,32 +406,30 @@ async def test_strip_again_command_grants_consent(tmp_path):
     reply = await cmd_strip_again(ctx)
 
     meta = session.metadata[CONTEXT_STRIP_METADATA_KEY]
-    assert meta["consent_grants"] == 1
+    assert meta["count"] == 2
     assert meta["consent_pending"] is False
-    assert "grant #1" in reply.content
-    loop.sessions.save.assert_called_with(session)
+    assert "Context strip complete" in reply.content
+    tools = [m for m in session.messages if m.get("role") == "tool"]
+    assert all(m["content"] == CONTEXT_STRIP_PLACEHOLDER for m in tools)
 
 
-async def test_strip_consent_gate_carries_user_notice(tmp_path):
-    """Evans 2026-11-07: the pause gate speaks. The consent refusal carries
-    the reason and the release valve for the runner to deliver in-channel —
-    never the opaque \"compaction failed\" again."""
+async def test_strip_exhausted_gate_carries_user_notice(tmp_path):
+    """The pause gate speaks when the shears run out of stale output: the
+    reason and the release valve, delivered in-channel — never an opaque
+    failure."""
     loop = _make_loop(tmp_path)
     session = _session_with_tool_results()
-    session.metadata[CONTEXT_STRIP_METADATA_KEY] = {
-        "count": 1,
-        "consent_grants": 0,
-        "consent_pending": False,
-    }
+    _persist(session, loop)
 
     outcome = await loop._context_strip_for_turn(session, workspace=tmp_path)
 
     assert outcome.status == "consent_required"
+    assert outcome.reason == "strip-exhausted"
     assert outcome.user_notice is not None
-    assert "/strip-again" in outcome.user_notice
+    assert "/compact" in outcome.user_notice
+    assert "/new" in outcome.user_notice
     assert "pause gate" in outcome.user_notice.lower()
-    # The notification is the point: the gate names the overload signal.
-    assert "carrying too much" in outcome.user_notice
+    assert "working set" in outcome.user_notice
     # And it points at the durable record.
     assert outcome.error_file is not None
     assert outcome.error_file in outcome.user_notice
@@ -391,7 +464,9 @@ async def test_strip_preservation_refusal_carries_user_notice(tmp_path, monkeypa
         lambda *args, **kwargs: None,
     )
 
-    outcome = await loop._context_strip_for_turn(session, workspace=tmp_path)
+    outcome = await loop._context_strip_for_turn(
+        session, workspace=tmp_path, keep_recent_tool_results=0,
+    )
 
     assert outcome.status == "refused"
     assert outcome.user_notice is not None
@@ -479,10 +554,34 @@ async def test_strip_ages_out_reasoning_before_the_current_turn(tmp_path):
     )
     _persist(session, loop)
 
-    outcome = await loop._context_strip_for_turn(session, workspace=tmp_path)
+    outcome = await loop._context_strip_for_turn(
+        session, workspace=tmp_path, keep_recent_tool_results=0,
+    )
 
     assert outcome.status == "stripped"
     assert session.messages[1]["reasoning_content"] == ""
     assert session.messages[3]["reasoning_content"] == ""
     assert session.messages[5]["reasoning_content"] == "current chain"
     assert "reasoning block(s) aged out" in (outcome.reason or "")
+
+
+async def test_idle_sweep_strip_takes_the_whole_stale_set(tmp_path):
+    """Idle > 1h (Evans 2026-11-14): nothing is in flight, so the sweep
+
+    takes every tool result — not just the ones older than the last N — and
+    still pays the preservation price before it edits the record.
+    """
+    loop = _make_loop(tmp_path)
+    session = _session_with_tool_results()
+    _persist(session, loop)
+
+    outcome = await loop._strip_idle_session_for_sweep(session)
+
+    assert outcome.status == "stripped"
+    assert outcome.stripped == 2
+    assert outcome.kept_recent == 0
+    tools = [m for m in session.messages if m.get("role") == "tool"]
+    assert [m["content"] for m in tools] == [CONTEXT_STRIP_PLACEHOLDER] * 2
+    session_path = loop.sessions._get_session_path(session.key)
+    siblings = list(session_path.parent.glob(f"{session_path.name}.pre-strip-*.bak"))
+    assert len(siblings) == 1

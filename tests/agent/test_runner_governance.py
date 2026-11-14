@@ -531,11 +531,22 @@ async def test_runner_delivers_pause_gate_notice(monkeypatch):
     assert compaction_events[0].reason == "strip-consent-required"
 
 
-async def test_runner_strips_at_most_once_without_consent(monkeypatch):
-    """Pressure surviving a strip (the overflow lives in prose) triggers the
-    handler's second call, which the single-run law answers with refusal."""
+async def test_runner_strips_again_while_pressure_survives(monkeypatch):
+    """Evans 2026-11-12, reissued 2026-11-14: no cap on strips.
+
+    Pressure that survives a strip (the overflow lives in prose) strips
+    again; the loop is bounded by progress, not by a count, so a second
+    shear that finally fits continues the turn.
+    """
     provider = MagicMock(spec=LLMProvider)
-    provider.chat_stream_with_retry = AsyncMock()
+    provider.can_resume_conversation_state.return_value = False
+    requests: list[list[dict]] = []
+
+    async def request(*, messages, **_kwargs):
+        requests.append(messages)
+        return LLMResponse(content="done")
+
+    provider.chat_stream_with_retry = request
     tools = MagicMock()
     tools.get_definitions.return_value = []
     fat_result = "tool output " * 2_000
@@ -551,7 +562,7 @@ async def test_runner_strips_at_most_once_without_consent(monkeypatch):
             else (100, "test-counter")
         ),
     )
-    stripped_history = [
+    partial = [
         {"role": "assistant", "content": fat_prose},
         {
             "role": "tool",
@@ -559,30 +570,82 @@ async def test_runner_strips_at_most_once_without_consent(monkeypatch):
             "name": "read_file",
             "content": CONTEXT_STRIP_PLACEHOLDER,
         },
+        {"role": "tool", "tool_call_id": "call-2", "name": "read_file", "content": fat_result},
+    ]
+    fitting = [
+        {"role": "assistant", "content": "short"},
+        {"role": "tool", "tool_call_id": "call-1", "name": "read_file", "content": CONTEXT_STRIP_PLACEHOLDER},
     ]
     strip = AsyncMock(side_effect=[
-        ContextStripOutcome(status="stripped", history=stripped_history),
-        ContextStripOutcome(status="consent_required", reason="strip-consent-required"),
+        ContextStripOutcome(status="stripped", history=partial, stripped=1),
+        ContextStripOutcome(status="stripped", history=fitting, stripped=1),
     ])
     compaction_events: list[ContextCompactionEvent] = []
 
     async def observe_compaction(event: ContextCompactionEvent) -> None:
         compaction_events.append(event)
 
+    result = await AgentRunner().run(make_run_spec(
+        provider,
+        initial_messages=None,
+        transcript_input=TranscriptInput(
+            history=[
+                {"role": "assistant", "content": fat_prose},
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-1",
+                    "name": "read_file",
+                    "content": fat_result,
+                },
+            ],
+            current_message="continue",
+        ),
+        transcript_builder=_build_transcript,
+        context_strip=strip,
+        tools=tools,
+        model="test-model",
+        context_window_tokens=1_624,
+        max_tokens=100,
+        max_iterations=1,
+        max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
+        events=EventSink(observe_compaction),
+    ))
+
+    # Two shears in one pressure event, and the turn went on.
+    assert strip.await_count == 2
+    assert result.stop_reason != "consent_required"
+    assert requests  # the model was asked, on the stripped transcript
+    assert [event.phase for event in compaction_events] == ["stripped", "stripped"]
+
+
+async def test_runner_stops_when_a_strip_frees_nothing(monkeypatch):
+    """The one brake left: a strip that shears zero is a no-op, so the loop
+    stops instead of spending the ceiling on it."""
+    provider = MagicMock(spec=LLMProvider)
+    provider.chat_stream_with_retry = AsyncMock()
+    tools = MagicMock()
+    tools.get_definitions.return_value = []
+    fat_prose = "assistant prose " * 2_000
+    monkeypatch.setattr(
+        "nanobot.agent.context_governance.estimate_prompt_tokens_chain",
+        lambda _provider, _model, messages, _tools: (
+            (600, "test-counter")
+            if any(message.get("content") == fat_prose for message in messages)
+            else (100, "test-counter")
+        ),
+    )
+    strip = AsyncMock(return_value=ContextStripOutcome(
+        status="stripped",
+        history=[{"role": "assistant", "content": fat_prose}],
+        stripped=0,
+    ))
+
     with pytest.raises(ContextWindowExceededError):
         await AgentRunner().run(make_run_spec(
             provider,
             initial_messages=None,
             transcript_input=TranscriptInput(
-                history=[
-                    {"role": "assistant", "content": fat_prose},
-                    {
-                        "role": "tool",
-                        "tool_call_id": "call-1",
-                        "name": "read_file",
-                        "content": fat_result,
-                    },
-                ],
+                history=[{"role": "assistant", "content": fat_prose}],
                 current_message="continue",
             ),
             transcript_builder=_build_transcript,
@@ -593,12 +656,9 @@ async def test_runner_strips_at_most_once_without_consent(monkeypatch):
             max_tokens=100,
             max_iterations=1,
             max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
-            events=EventSink(observe_compaction),
         ))
 
-    assert strip.await_count == 2
-    provider.chat_stream_with_retry.assert_not_awaited()
-    assert [event.phase for event in compaction_events] == ["stripped", "failed"]
+    assert strip.await_count == 1
 
 
 async def test_runner_strips_in_flight_tool_results_and_keeps_current_exchange(

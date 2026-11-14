@@ -61,20 +61,24 @@ TranscriptBuilder = Callable[[TranscriptInput], list[dict[str, Any]]]
 # replaced with this frozen line; the session re-runs on the stripped file.
 CONTEXT_STRIP_PLACEHOLDER = "[context exceeded, tool call result stripped.]"
 # Session metadata key carrying the strip ledger: count, last_at,
-# consent_grants, consent_pending. One door — the file answers every audit.
+# last_preservation, lifetime_strips. consent_grants and consent_pending are
+# vestigial (the gate they served is gone, Evans 2026-11-12/2026-11-14); the
+# keys stay so old session files keep reading. One door — the file answers
+# every audit.
 CONTEXT_STRIP_METADATA_KEY = "_context_strip"
 
 
 def reset_strip_ledger(metadata: dict[str, Any], *, reason: str) -> bool:
-    """Reset the strip ledger when a successful fold closes the episode.
+    """Book the episode's strips into the lifetime total at a fold boundary.
 
-    Evans 2026-11-07: the single-run law's budget is one automatic strip
-    per session EPISODE, not per session lifetime — "twice in one day, not
-    twice ever." A successful fold (the goodnight clear or a committed
-    compact checkpoint) is the episode boundary: the ledger's count,
-    grants, and pending flag reset, so the next pressure trip strips
-    without asking. The preservation reference and a lifetime strip count
-    stay for audit — the file answers every question about BOTH clocks.
+    Evans 2026-11-07 made a successful fold the end of a strip EPISODE:
+    one automatic strip per fold, so the count reset and the next pressure
+    trip stripped without asking. There is no budget left to reset (Evans
+    2026-11-12, reissued 2026-11-14) — a session strips as often as it has
+    stale tool output — so this is now pure visibility: the episode count
+    rolls into lifetime_strips, and the preservation reference and the
+    lifetime total stay for audit. The file answers every question about
+    BOTH clocks.
 
     Returns True when the ledger changed. A session with no ledger, or a
     ledger already at zero, is left untouched — no scar, no entry.
@@ -120,6 +124,14 @@ class ContextStripOutcome:
     history: list[dict[str, Any]] | None = None
     reason: str | None = None
     error_file: str | None = None
+    # How many tool results this strip actually sheared, and how many were
+    # kept because they are the turn's working set (Evans 2026-11-14). The
+    # pressure loop's progress guard reads ``stripped``: zero means the
+    # handler had nothing stale left, so another attempt would be a no-op.
+    # None means the handler did not report — the guard then trusts the
+    # outcome and the runaway ceiling bounds the loop instead.
+    stripped: int | None = None
+    kept_recent: int = 0
     # The pause gate's own words (Evans 2026-11-07): when the strip cannot
     # run, the user hears WHY in-channel plus the release valve, never the
     # opaque "compaction failed". Composed by the session-side handler,
@@ -134,6 +146,11 @@ ProviderCompactionConsolidator = Callable[
 ]
 
 SNIP_SAFETY_BUFFER = 1024
+# Runaway ceiling, not policy (Evans 2026-11-14): a pressure event may strip
+# as many times as it needs while each strip shears something new. 30 is the
+# outer bound on a loop that should exit long before it — the progress guard
+# in _strip_for_pressure stops at the first strip that frees nothing.
+STRIP_ATTEMPTS_PER_PRESSURE = 30
 # read_file has its own bound; exempt it to avoid persist->read->persist loops.
 TOOL_RESULT_OFFLOAD_EXEMPT_TOOLS = frozenset({"read_file"})
 BACKFILL_CONTENT = "[Tool result unavailable — call was interrupted or lost]"
@@ -661,16 +678,19 @@ class ContextGovernor:
         in-turn transcript around it and the turn continues. No model call
         is spent on the strip itself.
 
-        The single-run law lives in the handler: a session may be stripped
-        once without consent. If pressure survives a strip, the second call
-        comes back ``consent_required`` and the turn fails clearly — pause
-        and notify, never a retry storm.
+        There is no cap on strips (Evans 2026-11-12, reissued 2026-11-14).
+        A pressure that survives a strip strips again, as many times as
+        there is stale tool output left to cut. STRIP_ATTEMPTS_PER_PRESSURE
+        is a runaway ceiling, not a policy: the loop stops on progress, at
+        the first strip that shears nothing new, and the turn then fails
+        clearly with the gate's own words — pause and notify, never a retry
+        storm.
         """
         compaction = state.compaction
         strip = state.config.context_strip
         assert compaction is not None and strip is not None
         measured, source = pressure
-        for _attempt in range(2):
+        for _attempt in range(STRIP_ATTEMPTS_PER_PRESSURE):
             outcome = await strip()
             if outcome.status != "stripped" or outcome.history is None:
                 await state.events.emit(
@@ -686,6 +706,24 @@ class ContextGovernor:
                     estimated_tokens=measured,
                     input_budget=self.input_budget(state.config),
                     source=f"context strip ({outcome.reason or 'unavailable'})",
+                    user_notice=outcome.user_notice,
+                )
+            if outcome.stripped is not None and outcome.stripped <= 0:
+                # A strip that shears nothing is a no-op wearing the word
+                # "stripped". Stop here rather than spend the ceiling on it.
+                await state.events.emit(
+                    ContextCompactionEvent(
+                        compaction_id=uuid4().hex,
+                        phase="failed",
+                        reason="strip-no-progress",
+                        error_file=outcome.error_file,
+                    ),
+                )
+                raise ContextWindowExceededError(
+                    session_key=state.config.session_key,
+                    estimated_tokens=measured,
+                    input_budget=self.input_budget(state.config),
+                    source="context strip made no progress",
                     user_notice=outcome.user_notice,
                 )
             new_input = replace(compaction.transcript_input, history=outcome.history)
@@ -770,13 +808,16 @@ class ContextGovernor:
             if remaining is None:
                 return prepared
             measured, source = remaining
-        # Unreachable while the handler keeps the single-run law; fail
-        # clearly rather than loop if it ever doesn't.
+        # The runaway ceiling: pressure survived every attempt in the
+        # budget. Fail clearly rather than loop forever.
         raise ContextWindowExceededError(
             session_key=state.config.session_key,
             estimated_tokens=measured,
             input_budget=self.input_budget(state.config),
-            source=f"context strip did not relieve pressure ({source})",
+            source=(
+                "context strip did not relieve pressure after "
+                f"{STRIP_ATTEMPTS_PER_PRESSURE} attempts ({source})"
+            ),
         )
 
     async def prepare_request(

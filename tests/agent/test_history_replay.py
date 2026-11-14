@@ -109,14 +109,16 @@ async def test_runner_checkpoint_keeps_current_user_as_replay_boundary(tmp_path:
     )
 
     # The law (Evans 2026-09-24), restated for the pause gate (Evans
-    # 2026-11-07): the archive pass cannot fit this session's full context
-    # in one provider call (8k window), and the strip's consent gate does
-    # not raise through the turn — it pauses with its own words in-channel,
-    # naming the release valve. Nothing is fabricated, truncated, or
-    # deleted either way.
+    # 2026-11-07, and for the strip's stale-not-recent guard 2026-11-14):
+    # the archive pass cannot fit this session's full context in one
+    # provider call (8k window). The strip shears every stale tool result
+    # and keeps the recent working set; when pressure still exceeds after
+    # that, the gate pauses with its own words in-channel, naming the way
+    # through. Nothing is fabricated, truncated, or deleted either way.
     assert result is not None
     assert "Context pause gate" in result.content
-    assert "/strip-again" in result.content
+    assert "/compact" in result.content
+    assert "/new" in result.content
     assert any(message.get("content") == "long older turn" for message in session.messages)
     assert any(message.get("content") == "old" for message in session.messages)
     assert "_last_summary" not in session.metadata

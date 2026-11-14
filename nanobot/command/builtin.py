@@ -320,52 +320,33 @@ async def cmd_new(ctx: CommandContext) -> OutboundMessage:
 
 
 async def cmd_strip_again(ctx: CommandContext) -> OutboundMessage:
-    """Grant consent for one more context strip (the single-run law).
+    """Run another tool-result strip now.
 
-    Evans 2026-10-10: a session gets ONE automatic tool-result strip. A
-    second pressure trip means unintended behavior, so it pauses until the
-    user (this command) or an operator (nime, via the metadata flag) grants
-    exactly one more.
+    This verb used to release the single-run law's gate by one. That gate is
+    gone (Evans 2026-11-12, reissued 2026-11-14): there is no consent left to
+    grant, so the verb now means what a person typing it means — strip
+    again — and it runs the same shear `/strip` runs.
     """
-    from nanobot.agent.context_governance import CONTEXT_STRIP_METADATA_KEY
-
-    loop = ctx.loop
-    session = ctx.session or loop.sessions.get_or_create(ctx.key)
-    meta = dict(session.metadata.get(CONTEXT_STRIP_METADATA_KEY) or {})
-    grants = meta.get("consent_grants")
-    grants = (grants if isinstance(grants, int) else 0) + 1
-    meta["consent_grants"] = grants
-    meta["consent_pending"] = False
-    session.metadata[CONTEXT_STRIP_METADATA_KEY] = meta
-    loop.sessions.save(session)
-    return OutboundMessage(
-        channel=ctx.msg.channel,
-        chat_id=ctx.msg.chat_id,
-        content=(
-            f"Consent recorded (grant #{grants}) — the next over-budget turn "
-            "may strip tool call results once more. Resend your message."
-        ),
-        metadata={**dict(ctx.msg.metadata or {}), "render_as": "text"},
-    )
+    return await cmd_strip(ctx)
 
 
 async def cmd_strip(ctx: CommandContext) -> OutboundMessage:
     """Run the tool-result strip on this session now (Evans 2026-11-10).
 
-    A deliberate command is consent by definition: one grant is recorded so
-    the single-run law does not refuse the request that asked for it. The
-    shear itself is the same door every other strip uses — the pre-strip
+    The shear is the same door every other strip uses — the pre-strip
     sibling is still required, the ledger still counts the strip, provider
     state is reset, and the next turn begins from the stripped file. No
-    model call is spent on the strip.
+    model call is spent on the strip. There is no strip budget to spend
+    (Evans 2026-11-12, reissued 2026-11-14): the only thing that can refuse
+    a strip is having nothing stale left to shear.
     """
     from nanobot.agent.context_governance import CONTEXT_STRIP_METADATA_KEY
 
     loop = ctx.loop
     session = ctx.session or loop.sessions.get_or_create(ctx.key)
     meta = dict(session.metadata.get(CONTEXT_STRIP_METADATA_KEY) or {})
-    grants = meta.get("consent_grants")
-    meta["consent_grants"] = (grants if isinstance(grants, int) else 0) + 1
+    # Vestigial schema key: nothing gates on it any more, and old session
+    # files still carry it. Clear it so a stale True cannot confuse a reader.
     meta["consent_pending"] = False
     session.metadata[CONTEXT_STRIP_METADATA_KEY] = meta
     loop.sessions.save(session)
@@ -381,7 +362,14 @@ async def cmd_strip(ctx: CommandContext) -> OutboundMessage:
     except Exception:
         pass
 
-    outcome = await loop._context_strip_for_turn(session, workspace=workspace)
+    # A command is not a turn: nothing is in flight, so the working-set guard
+    # does not apply and the shear takes every stale tool result, which is
+    # what a person typing /strip is asking for.
+    outcome = await loop._context_strip_for_turn(
+        session,
+        workspace=workspace,
+        keep_recent_tool_results=0,
+    )
     ledger = session.metadata.get(CONTEXT_STRIP_METADATA_KEY) or {}
     if outcome.status == "stripped":
         sibling = ledger.get("last_preservation") or "(sibling recorded in the session ledger)"

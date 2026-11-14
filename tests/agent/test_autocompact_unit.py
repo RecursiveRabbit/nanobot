@@ -696,3 +696,181 @@ class TestPrepareSession:
         assert summary is not None
         assert summary["text"] == "Hot summary."
         # After hot path pops, cold path would kick in on next call
+
+
+class TestIdleStrip:
+    """Evans 2026-11-14: on idle > 1h, strip stale tool results fleet-wide.
+
+    Nothing is in flight for an idle session, so the sweep needs no consent
+    and no working-set guard — only the cheap question "would a strip
+    change this file?".
+    """
+
+    def _tool_session(self, key: str = "cli:test") -> Session:
+        return _make_session(
+            key=key,
+            messages=[
+                {"role": "user", "content": "read it"},
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-1",
+                    "name": "read_file",
+                    "content": "a very large file body",
+                },
+            ],
+        )
+
+    def _idle_scan(self, session: Session, *, idle_minutes: int, ttl: int = 15):
+        from datetime import datetime, timedelta
+
+        stale_at = datetime.now() - timedelta(minutes=idle_minutes)
+        session.updated_at = stale_at
+        sessions = MagicMock(spec=SessionManager)
+        sessions.list_sessions.return_value = [{
+            "key": session.key,
+            "updated_at": stale_at.isoformat(),
+        }]
+        sessions.get_or_create.return_value = session
+        consolidator = MagicMock()
+        consolidator.compact_idle_session = AsyncMock(return_value="Summary.")
+        strip = AsyncMock(return_value=MagicMock(
+            status="stripped", reason="1 tool result(s) stripped",
+        ))
+        ac = AutoCompact(
+            sessions=sessions,
+            consolidator=consolidator,
+            session_ttl_minutes=ttl,
+            idle_strip_after_minutes=60,
+            strip_idle=strip,
+        )
+        scheduled: list = []
+        ac.check_expired(scheduled.append, _runtime, active_session_keys=())
+        return ac, strip, consolidator, scheduled
+
+    async def test_idle_session_is_stripped_before_any_fold(self):
+        session = self._tool_session()
+        ac, strip, consolidator, scheduled = self._idle_scan(
+            session, idle_minutes=90,
+        )
+
+        assert len(scheduled) == 1
+        await scheduled[0]
+
+        strip.assert_awaited_once_with(session)
+        # One mutation at a time: the fold waits for the strip's pass.
+        consolidator.compact_idle_session.assert_not_awaited()
+        assert "cli:test" not in ac._stripping
+        # The fold had work queued too, but not in this pass.
+        assert ac._has_unarchived_messages("cli:test") is True
+
+    async def test_session_under_the_idle_threshold_is_not_stripped(self):
+        session = self._tool_session()
+        _ac, strip, _consolidator, scheduled = self._idle_scan(
+            session, idle_minutes=30, ttl=0,
+        )
+
+        assert scheduled == []
+        strip.assert_not_awaited()
+
+    async def test_active_session_is_never_stripped(self):
+        session = self._tool_session()
+        sessions = MagicMock(spec=SessionManager)
+        sessions.list_sessions.return_value = [{
+            "key": session.key,
+            "updated_at": "2000-01-01T00:00:00",
+        }]
+        sessions.get_or_create.return_value = session
+        strip = AsyncMock()
+        ac = AutoCompact(
+            sessions=sessions,
+            consolidator=MagicMock(),
+            session_ttl_minutes=0,
+            idle_strip_after_minutes=60,
+            strip_idle=strip,
+        )
+        scheduled: list = []
+
+        ac.check_expired(
+            scheduled.append, _runtime, active_session_keys={"cli:test"},
+        )
+
+        assert scheduled == []
+        strip.assert_not_awaited()
+
+    async def test_nothing_stale_means_no_strip_no_sibling(self):
+        from nanobot.agent.context_governance import CONTEXT_STRIP_PLACEHOLDER
+
+        session = _make_session(
+            key="cli:test",
+            messages=[
+                {"role": "user", "content": "read it"},
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-1",
+                    "name": "read_file",
+                    "content": CONTEXT_STRIP_PLACEHOLDER,
+                },
+            ],
+        )
+        _ac, strip, _consolidator, scheduled = self._idle_scan(
+            session, idle_minutes=90, ttl=0,
+        )
+
+        assert scheduled == []
+        strip.assert_not_awaited()
+
+    async def test_a_session_that_woke_up_is_not_stripped(self):
+        """The scan's verdict is re-checked on the session itself: a message
+        that arrives between scan and strip turns the idle strip off."""
+        from datetime import datetime
+
+        session = self._tool_session()
+        _ac, strip, _consolidator, scheduled = self._idle_scan(
+            session, idle_minutes=90,
+        )
+        # The turn landed after the listing was taken.
+        session.updated_at = datetime.now()
+
+        await scheduled[0]
+
+        strip.assert_not_awaited()
+
+    async def test_idle_strip_is_off_unless_configured(self):
+        session = self._tool_session()
+        sessions = MagicMock(spec=SessionManager)
+        sessions.list_sessions.return_value = [{
+            "key": session.key,
+            "updated_at": "2000-01-01T00:00:00",
+        }]
+        sessions.get_or_create.return_value = session
+        strip = AsyncMock()
+        ac = AutoCompact(
+            sessions=sessions,
+            consolidator=MagicMock(),
+            session_ttl_minutes=0,
+            strip_idle=strip,
+        )
+        scheduled: list = []
+
+        ac.check_expired(scheduled.append, _runtime, active_session_keys=())
+
+        assert scheduled == []
+        strip.assert_not_awaited()
+
+    def test_idle_threshold_uses_its_own_minutes(self):
+        from datetime import datetime, timedelta
+
+        ac = AutoCompact(sessions=MagicMock(spec=SessionManager),
+                         consolidator=MagicMock(), session_ttl_minutes=15)
+        now = datetime(2026, 11, 14, 12, 0, 0)
+
+        assert ac._is_idle_at_least(
+            (now - timedelta(minutes=59)).isoformat(), 60, now,
+        ) is False
+        assert ac._is_idle_at_least(
+            (now - timedelta(minutes=60)).isoformat(), 60, now,
+        ) is True
+        # Zero disables the threshold, whatever the timestamp says.
+        assert ac._is_idle_at_least(
+            (now - timedelta(days=9)).isoformat(), 0, now,
+        ) is False

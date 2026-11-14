@@ -213,43 +213,77 @@ def _strip_record_line(error_file: str | None) -> str:
     )
 
 
-def _strip_consent_notice(
+# Stale, not recent (Evans 2026-11-14). A strip may shear old tool results
+# without limit, but it must never shear the calls the turn in flight is
+# standing on, so this many of the most recent tool results are always kept.
+# A no-turn caller (idle sweep, /strip) passes 0: nothing is in flight, so
+# there is no working set to protect. This bounds WHICH results go, never how
+# many strips may run.
+STRIP_KEEP_RECENT_TOOL_RESULTS = 8
+
+
+def _strip_plan(
+    messages: list[dict[str, Any]],
     *,
-    count: int,
-    grants: int,
-    error_file: str | None,
-) -> str:
-    """The pause gate's words for the consent trip (Evans 2026-11-07).
+    keep_recent: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """Split persisted tool rows into shearable targets and kept rows.
 
-    The user always gets the reason and the release valve in-channel; the
-    notification IS the point — a tripped gate means the session is being
-    loaded too heavily, and that is a process signal, not just an error.
+    Stale, not recent (Evans 2026-11-14): the calls a turn is standing on
+    are the ones it just made, so the most recent ``keep_recent`` tool
+    results are never targets. Evans offered two shapes for the guard —
+    keep the most recent N, or keep the current turn's calls outright —
+    and this takes the first, because the second cannot relieve the case
+    the strip exists for: a turn that has made fifty calls is over budget
+    *because of those calls*, and protecting all fifty would leave the
+    shears with nothing to cut until the turn ended.
+
+    ``keep_recent=0`` is the no-turn licence: an idle sweep or a typed
+    command has nothing in flight, so there is no working set to protect
+    and every stale tool result may go.
     """
-    return (
-        "⏸ **Context pause gate.**\n\n"
-        "This turn crossed the model's context window, and this session "
-        f"already used its one automatic tool-result strip since the last "
-        f"fold ({count} strip(s), {grants} consent grant(s)). I paused "
-        "here rather than strip again without asking.\n\n"
-        "To push the strip through manually: send `/strip-again`, then "
-        "resend your message — the turn will strip old tool results and "
-        "continue. Nothing was changed and nothing was lost; the full "
-        "record stays on disk.\n\n"
-        "Worth knowing: this gate tripping means the session is carrying "
-        "too much. If it keeps happening, the answer is to rethink the "
-        "load, not just to keep pushing through.\n\n"
-        + _strip_record_line(error_file)
-    )
+    keep = max(0, keep_recent)
+    candidates = [
+        index
+        for index, message in enumerate(messages)
+        if message.get("role") == "tool"
+        and message.get("content") != CONTEXT_STRIP_PLACEHOLDER
+    ]
+    if keep and len(candidates) > keep:
+        target_indexes = candidates[:-keep]
+    elif keep:
+        target_indexes = []
+    else:
+        target_indexes = candidates
+    targets = [messages[index] for index in target_indexes]
+    return targets, len(candidates) - len(targets)
 
 
-def _strip_exhausted_notice(*, error_file: str | None) -> str:
-    """The pause gate's words when there is nothing left to strip."""
+def _strip_exhausted_notice(*, error_file: str | None, kept_recent: int = 0) -> str:
+    """The pause gate's words when there is nothing left to strip.
+
+    Two ways to arrive here (Evans 2026-11-14): there was never any tool
+    output to cut, or everything left belongs to the turn in flight. The
+    notice says which, because they call for different next moves.
+    """
+    if kept_recent:
+        reason = (
+            f"every tool result still carrying content ({kept_recent} of "
+            "them) belongs to this turn or the most recent rows, and the "
+            "shears do not cut the working set.\n\n"
+        )
+    else:
+        reason = (
+            "there is no tool output left to cut — the overflow lives in "
+            "conversation prose, not tool results, so the shears cannot "
+            "help here.\n\n"
+        )
     return (
         "⏸ **Context pause gate.**\n\n"
         "This turn crossed the model's context window and the strip found "
-        "nothing left to cut — the overflow lives in conversation prose, "
-        "not tool output, so the shears cannot help here.\n\n"
-        "The ways through: `/compact` folds this session into a summary "
+        "nothing left to cut: "
+        + reason
+        + "The ways through: `/compact` folds this session into a summary "
         "checkpoint and continues; `/new` archives and starts fresh. "
         "Nothing was changed.\n\n"
         + _strip_record_line(error_file)
@@ -366,6 +400,7 @@ class AgentLoop:
         restart_mode: str = "auto",
         local_trigger_store: LocalTriggerStore | None = None,
         idle_compact_check_interval_seconds: int = 0,
+        idle_strip_after_minutes: int = 0,
         recovery_admission: RecoveryAdmission | None = None,
     ):
         from nanobot.config.schema import ToolsConfig
@@ -514,6 +549,8 @@ class AgentLoop:
             consolidator=self.consolidator,
             session_ttl_minutes=session_ttl_minutes,
             bind_events=self._idle_events,
+            idle_strip_after_minutes=idle_strip_after_minutes,
+            strip_idle=self._strip_idle_session_for_sweep,
         )
         self._idle_compact_check_interval_s = idle_compact_check_interval_seconds
         self._next_idle_compact_check_at = time.monotonic()
@@ -579,6 +616,7 @@ class AgentLoop:
             disabled_skills=defaults.disabled_skills,
             session_ttl_minutes=defaults.session_ttl_minutes,
             idle_compact_check_interval_seconds=defaults.idle_compact_check_interval_seconds,
+            idle_strip_after_minutes=defaults.idle_strip_after_minutes,
             tools_config=config.tools,
             model_presets=preset_helpers.configured_model_presets(config),
             model_preset=defaults.model_preset,
@@ -862,6 +900,7 @@ class AgentLoop:
         session: Session,
         *,
         workspace: Path | None,
+        keep_recent_tool_results: int = STRIP_KEEP_RECENT_TOOL_RESULTS,
     ) -> ContextStripOutcome:
         """The context-exceeded strip, session side (Evans 2026-10-10).
 
@@ -871,84 +910,56 @@ class AgentLoop:
         re-runs on the stripped file. The mutation is durable — the file is
         the truth and the model reads its own scar tissue.
 
-        The single-run law (per episode, Evans 2026-11-07): one strip per
-        session since the last successful fold without consent. A second
-        trip means the agent is doing something we didn't intend — the
-        handler refuses, flags consent_pending in the session metadata,
-        drops the raw record in the errors/ door, and the turn pauses with
-        the gate's own words in-channel (never the opaque failure).
-        `/strip-again` (user) or an operator grant (nime) releases exactly
-        one more strip.
+        The single-run law is gone (Evans 2026-11-12, reissued 2026-11-14).
+        There is no cap on tool-result strips: the gate asked "how many
+        times has this session stripped", and that was always the wrong
+        question. The right one is "is there anything left to shear".
+        Every pressure trip strips; the loop above strips again if the
+        pressure survives; the only brake is the exhausted path below,
+        which fires when no stale tool result is left to cut.
+
+        One guard survives, and it is not a limit on strips — it is a
+        limit on WHICH results (Evans 2026-11-14): stale, not recent. The
+        calls a turn is standing on are the ones it just made, so the
+        current turn's tool results are kept and the most recent
+        STRIP_KEEP_RECENT_TOOL_RESULTS act as a floor.
         """
         async with self.consolidator.get_lock(session.key):
             meta = dict(session.metadata.get(CONTEXT_STRIP_METADATA_KEY) or {})
             count = meta.get("count") if isinstance(meta.get("count"), int) else 0
-            grants = (
-                meta.get("consent_grants")
-                if isinstance(meta.get("consent_grants"), int)
-                else 0
+            targets, kept_recent = _strip_plan(
+                session.messages,
+                keep_recent=keep_recent_tool_results,
             )
-            if count >= 1 + grants:
-                meta["consent_pending"] = True
-                session.metadata[CONTEXT_STRIP_METADATA_KEY] = meta
-                self.sessions.save(session)
-                error_file = write_harness_error(
-                    workspace,
-                    kind="context-strip-consent-required",
-                    session_key=session.key,
-                    body=(
-                        "Context pressure tripped again after "
-                        f"{count} strip(s) with {grants} consent grant(s).\n"
-                        "The single-run law (Evans 2026-10-10, per-episode "
-                        "from 2026-11-07) allows one automatic strip per "
-                        "session episode; a second requires user consent "
-                        "(/strip-again) or an operator grant.\n"
-                        "The session is paused at this turn; rescue is a "
-                        "reviewed event."
-                    ),
-                )
-                logger.warning(
-                    "Context strip for {} refused: consent required "
-                    "(count={}, grants={}, record={})",
-                    session.key, count, grants, error_file,
-                )
-                return ContextStripOutcome(
-                    status="consent_required",
-                    reason="strip-consent-required",
-                    error_file=error_file,
-                    user_notice=_strip_consent_notice(
-                        count=count, grants=grants, error_file=error_file,
-                    ),
-                )
-            targets = [
-                message
-                for message in session.messages
-                if message.get("role") == "tool"
-                and message.get("content") != CONTEXT_STRIP_PLACEHOLDER
-            ]
             if not targets:
-                # Pressure with nothing left to strip lives outside tool
-                # results — shears cannot help. Pause and notify.
+                # Nothing stale left. Either there was never any tool output
+                # or everything still carrying content is the working set of
+                # this turn — shears cannot help either way. Pause and say so.
                 error_file = write_harness_error(
                     workspace,
                     kind="context-strip-exhausted",
                     session_key=session.key,
                     body=(
-                        "Context pressure with no unstripped tool results; "
-                        "the overflow lives in prose, not tool output.\n"
+                        "Context pressure with no shearable tool results "
+                        f"({kept_recent} kept as recent or in-flight).\n"
+                        "The overflow lives in prose or in the current "
+                        "turn's own working set; shears cannot help.\n"
                         "The session is paused at this turn; rescue is a "
                         "reviewed event."
                     ),
                 )
                 logger.warning(
-                    "Context strip for {} found nothing to strip (record={})",
-                    session.key, error_file,
+                    "Context strip for {} found nothing to strip "
+                    "(kept_recent={}, record={})",
+                    session.key, kept_recent, error_file,
                 )
                 return ContextStripOutcome(
                     status="consent_required",
                     reason="strip-exhausted",
                     error_file=error_file,
-                    user_notice=_strip_exhausted_notice(error_file=error_file),
+                    user_notice=_strip_exhausted_notice(
+                        error_file=error_file, kept_recent=kept_recent,
+                    ),
                 )
             # The desk's boundary (2026-10-11, adopted verbatim): BEFORE any
             # mutation, a verified full-fidelity sibling of the session file
@@ -1020,6 +1031,8 @@ class AgentLoop:
                 count=count + 1,
                 last_at=datetime.now().isoformat(),
                 consent_pending=False,
+                last_stripped=stripped,
+                last_kept_recent=kept_recent,
             )
             session.metadata[CONTEXT_STRIP_METADATA_KEY] = meta
             # Responses-style state is append-only; a rewritten history
@@ -1035,7 +1048,29 @@ class AgentLoop:
                 history=session.get_history(),
                 reason=f"{stripped} tool result(s) stripped"
                 + (f"; {reasoning_aged} reasoning block(s) aged out" if reasoning_aged else ""),
+                stripped=stripped,
+                kept_recent=kept_recent,
             )
+
+    async def _strip_idle_session_for_sweep(
+        self, session: Session,
+    ) -> ContextStripOutcome:
+        """The idle sweep's strip (Evans 2026-11-14).
+
+        An hour of quiet means nothing is in flight: there is no working set
+        to protect, no consent to ask for, and stale tool results that cost
+        usage on every request that follows. So the sweep asks for the whole
+        stale set rather than the recent-N subset.
+
+        No workspace is passed: an idle strip is not a turn, and a failure
+        record belongs in the gateway log, not in some project's errors/
+        door that never asked for it.
+        """
+        return await self._context_strip_for_turn(
+            session,
+            workspace=None,
+            keep_recent_tool_results=0,
+        )
 
     async def _execute_compaction_tools(
         self,
@@ -1625,7 +1660,12 @@ class AgentLoop:
         self.auto_compact.check_expired(
             self.schedule_background,
             self.runtime_for_session,
-            active_session_keys=self._pending_queues.keys(),
+            # A queued message and a running turn are both "in flight" for
+            # the idle strip: the sweep must not shear a session the turn is
+            # holding. _active_tasks is the running half (Evans 2026-11-14).
+            active_session_keys=(
+                set(self._pending_queues) | set(self._active_tasks)
+            ),
         )
 
     async def run(self) -> None:

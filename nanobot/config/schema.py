@@ -123,6 +123,12 @@ class AgentDefaults(Base):
         default=60,
         ge=0,
     )  # Minimum interval in seconds between scans for idle sessions
+    idle_strip_after_minutes: int = Field(
+        default=60,
+        ge=0,
+        validation_alias=AliasChoices("idleStripAfterMinutes"),
+        serialization_alias="idleStripAfterMinutes",
+    )  # Shear stale tool results in sessions idle this long (0 = disabled)
     strings: dict[str, str] = Field(
         default_factory=dict,
     )  # Operator-owned overrides for injectable strings (template:/literal:/tool: keys)
