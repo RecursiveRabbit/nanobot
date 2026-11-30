@@ -34,6 +34,9 @@ async def run_local_trigger_queue(
     if submit_turn is None:
         raise ValueError("run_local_trigger_queue requires submit_turn")
     logger.info("Local trigger queue started")
+    logger.info(
+        "Local trigger queue: stranded-page sweep active — re-reads processing/ when the queue is idle"
+    )
     recovered = store.recover_processing_deliveries()
     if recovered:
         logger.warning(
