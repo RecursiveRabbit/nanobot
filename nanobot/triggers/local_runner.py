@@ -43,6 +43,17 @@ async def run_local_trigger_queue(
     while True:
         deliveries = store.claim_deliveries(limit=batch_size)
         if not deliveries:
+            # Nothing to claim and nothing in flight: the runner is between
+            # batches, so anything still sitting in processing/ has nobody
+            # delivering it. Requeue the unfinished ones — recovering only at
+            # start means a page abandoned by a failed turn is otherwise
+            # invisible until the process restarts.
+            stranded = store.requeue_stranded_deliveries()
+            if stranded:
+                logger.warning(
+                    "Trigger: requeued {} stranded delivery file(s) from processing",
+                    stranded,
+                )
             await asyncio.sleep(poll_interval_s)
             continue
 

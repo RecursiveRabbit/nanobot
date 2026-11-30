@@ -24,6 +24,7 @@ _MAX_RUN_HISTORY = 20
 _MAX_DELIVERY_ATTEMPTS = 10
 _RUN_RECORD_TEXT_MAX_CHARS = 4000
 _PROCESSING_RECOVERY_ERROR = "delivery was recovered from interrupted processing"
+_PROCESSING_STRANDED_ERROR = "delivery was requeued from processing while the runner was idle"
 
 
 class TriggerStoreError(RuntimeError):
@@ -47,6 +48,7 @@ class LocalTriggerStore:
         self.store_path = self.root / "triggers.json"
         self.inbox_dir = self.root / "inbox"
         self.processing_dir = self.root / "processing"
+        self._warned_stranded: set[str] = set()
         self.failed_dir = self.root / "failed"
         self.runs_dir = self.root / "runs"
         self._lock = FileLock(str(self.root / ".lock"))
@@ -235,9 +237,74 @@ class LocalTriggerStore:
                     logger.exception("Trigger: failed to parse processing delivery {}", path)
                     self._move_bad_delivery_unlocked(path)
                     continue
+                if self._run_record_status(delivery) in ("ok", "error"):
+                    # The turn already ran; only the delete was lost. Re-running
+                    # it on the next start would deliver a finished turn twice,
+                    # and a double fold is destructive in a way a late page is not.
+                    logger.warning(
+                        "Trigger: delivery {} finished before the last stop but its page "
+                        "survived; leaving it for a human rather than re-running it",
+                        delivery.id,
+                    )
+                    continue
                 if self._retry_delivery_unlocked(delivery, _PROCESSING_RECOVERY_ERROR):
                     recovered += 1
         return recovered
+
+    def _run_record_status(self, delivery: TriggerDelivery) -> str | None:
+        """Read the delivery's run-record status, or None when there is no record."""
+        record_path = self.runs_dir / f"{delivery.id}.json"
+        with suppress(OSError, ValueError):
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            if isinstance(record, dict):
+                value = record.get("status")
+                return value if isinstance(value, str) else None
+        return None
+
+    def requeue_stranded_deliveries(self) -> int:
+        """Requeue processing pages whose run record shows no finished delivery.
+
+        The runner calls this between batches, when nothing is in flight. A page
+        still in processing/ at that moment cannot be running, so it was
+        abandoned: its handler raised and the recovery move failed, its
+        completion step was interrupted, or the task that owned it died.
+        Recovering at start only cannot see any of those while the process stays
+        up, and `Restart=on-failure` only helps a crash — not a delivery that
+        failed inside a live gateway.
+
+        Pages whose run record says ok/error are LEFT ALONE ON PURPOSE: the turn
+        already ran, and delivering it again would run it twice. A double fold is
+        destructive in a way a late page is not, so those pages are a human's to
+        clear and bin/trigger-claims.py names them LEAK.
+        """
+        self._ensure_dirs()
+        requeued = 0
+        with self._lock:
+            for path in sorted(self.processing_dir.glob("*.json")):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    delivery = TriggerDelivery.from_dict(
+                        data.get("delivery", data),
+                        path=path,
+                    )
+                except Exception:
+                    logger.exception("Trigger: failed to parse stranded delivery {}", path)
+                    self._move_bad_delivery_unlocked(path)
+                    continue
+                status = self._run_record_status(delivery)
+                if status in ("ok", "error"):
+                    if delivery.id not in self._warned_stranded:
+                        self._warned_stranded.add(delivery.id)
+                        logger.warning(
+                            "Trigger: delivery {} finished ({}) but its page is still claimed; "
+                            "leaving it for a human — re-delivering a finished turn is worse",
+                            delivery.id,
+                            status,
+                        )
+                    continue
+                if self._retry_delivery_unlocked(delivery, _PROCESSING_STRANDED_ERROR):
+                    requeued += 1
+        return requeued
 
     def complete_delivery(self, delivery: TriggerDelivery) -> None:
         """Delete a claimed delivery after it is handled."""

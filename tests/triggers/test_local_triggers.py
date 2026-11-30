@@ -668,3 +668,181 @@ def test_local_trigger_from_dict_accepts_null_run_history() -> None:
         }
     )
     assert trigger.run_history == []
+
+
+# --- stranded pages: recovery must not need a restart (ticket #17) -------------
+#
+# 2026-11-30. `recover_processing_deliveries()` runs only at gateway start, so a
+# page abandoned inside a live process was invisible until the next restart.
+# `Restart=on-failure` rescues a crash, not a delivery that failed while the
+# gateway stayed up. The runner now re-reads processing/ whenever it has nothing
+# left to claim — the one moment nothing can be in flight.
+
+def _strand(store: LocalTriggerStore, trigger: LocalTrigger, content: str, status: str | None):
+    """Enqueue, claim (which moves the page into processing/), then stamp a status."""
+    store.enqueue(trigger.id, content)
+    claimed = store.claim_deliveries()
+    assert len(claimed) == 1
+    assert claimed[0].path is not None and claimed[0].path.parent.name == "processing"
+    if status is not None:
+        store.write_delivery_run_record(claimed[0], status=status)
+    return claimed[0]
+
+
+def _abandon_in_processing(store: LocalTriggerStore, trigger: LocalTrigger, delivery_id: str, status: str):
+    """Put a page directly into processing/, as a task that died mid-delivery leaves it.
+
+    Written after the runner has started, because the start-only recovery would
+    otherwise pick it up and the test would prove nothing about the idle tick.
+    """
+    path = store.processing_dir / f"1796000000000-{delivery_id}.json"
+    _write_delivery_file(path, trigger_id=trigger.id, delivery_id=delivery_id)
+    (store.runs_dir / f"{delivery_id}.json").write_text(
+        json.dumps({"delivery_id": delivery_id, "status": status}), encoding="utf-8"
+    )
+    return path
+
+
+async def test_idle_tick_requeues_a_stranded_delivery_without_a_restart(tmp_path: Path) -> None:
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="CI review",
+        channel="websocket",
+        chat_id="chat-1",
+        session_key="websocket:chat-1",
+    )
+    submitted: list[InboundMessage] = []
+
+    async def _submit_turn(msg: InboundMessage):
+        submitted.append(msg)
+        return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id, content="done")
+
+    task = asyncio.create_task(
+        run_local_trigger_queue(
+            store=store,
+            submit_turn=_submit_turn,
+            is_channel_enabled=_channel_is_enabled,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        await asyncio.sleep(0.05)  # startup recovery has run; the loop is idle
+        abandoned = _abandon_in_processing(store, trigger, "tdl_stranded", "processing")
+        assert abandoned.exists()
+        for _ in range(300):
+            if submitted:
+                break
+            await asyncio.sleep(0.01)
+        assert submitted, "the idle tick never picked up the stranded page"
+        assert submitted[0].content == "queued"
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    assert list(store.processing_dir.glob("*.json")) == []
+    assert store.claim_deliveries() == []
+
+
+async def test_idle_tick_never_reruns_a_finished_delivery(tmp_path: Path) -> None:
+    """A page whose turn already ran must be left alone: re-delivery would run it twice."""
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="Fold",
+        channel="websocket",
+        chat_id="chat-1",
+        session_key="websocket:chat-1",
+    )
+    submitted: list[InboundMessage] = []
+
+    async def _submit_turn(msg: InboundMessage):
+        submitted.append(msg)
+        return None
+
+    task = asyncio.create_task(
+        run_local_trigger_queue(
+            store=store,
+            submit_turn=_submit_turn,
+            is_channel_enabled=_channel_is_enabled,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        await asyncio.sleep(0.05)
+        finished = _abandon_in_processing(store, trigger, "tdl_finished", "ok")
+        await asyncio.sleep(0.2)
+        assert submitted == [], "a finished delivery was delivered a second time"
+        assert store.requeue_stranded_deliveries() == 0
+        assert finished.exists(), "the finished page must stay where a human can see it"
+        assert (store.runs_dir / "tdl_finished.json").exists()
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+async def test_a_raising_turn_is_retried_and_not_stranded(tmp_path: Path) -> None:
+    """Ticket #17's stated mechanism: pin what actually happens. It is a retry."""
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="CI review",
+        channel="websocket",
+        chat_id="chat-1",
+        session_key="websocket:chat-1",
+    )
+    delivery = store.enqueue(trigger.id, "Review failed CI")
+    raised = asyncio.Event()
+
+    async def _submit_turn(_msg: InboundMessage):
+        raised.set()
+        raise RuntimeError("model call failed")
+
+    task = asyncio.create_task(
+        run_local_trigger_queue(
+            store=store,
+            submit_turn=_submit_turn,
+            is_channel_enabled=_channel_is_enabled,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        await asyncio.wait_for(raised.wait(), timeout=1)
+        for _ in range(100):
+            if not list(store.processing_dir.glob("*.json")):
+                break
+            await asyncio.sleep(0.01)
+        assert list(store.processing_dir.glob("*.json")) == [], (
+            "a raising turn left its page stranded in processing"
+        )
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    # Never stranded: the page is out of processing and either back in the inbox
+    # for a retry or exhausted into failed/ — both are decisions, not a loss.
+    assert list(store.processing_dir.glob("*.json")) == []
+    inbox = [p for p in store.inbox_dir.glob("*.json") if delivery.id in p.name]
+    failed = [p for p in store.failed_dir.glob("*.json") if delivery.id in p.name]
+    assert len(inbox) + len(failed) == 1, "the raising delivery vanished from the store"
+    surviving = inbox or failed
+    payload = json.loads(surviving[0].read_text(encoding="utf-8"))
+    body = payload.get("delivery", payload)
+    assert body["attempts"] >= 1
+    assert "model call failed" in (body.get("lastError") or "")
+
+
+def test_startup_recovery_leaves_a_finished_page_alone(tmp_path: Path) -> None:
+    """The start-only recovery must not re-run a delivery whose turn already ran."""
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="Fold",
+        channel="websocket",
+        chat_id="chat-1",
+        session_key="websocket:chat-1",
+    )
+    finished = _strand(store, trigger, "It's time for the fold.", "ok")
+
+    restarted = LocalTriggerStore(tmp_path)
+    assert restarted.recover_processing_deliveries() == 0
+    assert [p.name for p in restarted.processing_dir.glob("*.json")] == [finished.path.name]
