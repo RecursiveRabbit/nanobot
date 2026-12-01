@@ -16,6 +16,7 @@ from nanobot.security.network import (
     is_loopback_host,
     pin_resolved_url_dns,
     resolve_url_target,
+    validate_resolved_url,
     validate_url_target,
 )
 
@@ -360,5 +361,80 @@ def test_whitelist_allows_ipv6_mapped_cgnat():
         with patch("nanobot.security.network.socket.getaddrinfo", _fake_resolve_v6("ts.local", ["::ffff:100.100.1.1"])):
             ok, err = validate_url_target("http://ts.local/api")
             assert ok, f"Whitelisted IPv6-mapped CGNAT should be allowed, got: {err}"
+    finally:
+        configure_ssrf_whitelist([])
+
+
+# ---------------------------------------------------------------------------
+# A refusal must name the range and a remedy, not just an address
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("ip,cidr", [
+    ("100.64.0.1", "100.64.0.0/10"),
+    ("10.1.2.3", "10.0.0.0/8"),
+    ("172.20.0.9", "172.16.0.0/12"),
+    ("192.168.1.5", "192.168.0.0/16"),
+    ("127.0.0.1", "127.0.0.0/8"),
+])
+def test_refusal_names_the_blocked_range(ip: str, cidr: str):
+    """The refusal must say which range matched, not only which address did."""
+    with patch("nanobot.security.network.socket.getaddrinfo", _fake_resolve("box.local", [ip])):
+        ok, err = validate_url_target("http://box.local/path")
+    assert not ok
+    assert "private/internal address" in err, err
+    assert cidr in err, f"refusal should name {cidr}: {err}"
+
+
+def test_refusal_names_both_routes_that_are_not_a_bypass():
+    """The two routes that work: a narrow operator whitelist, or the service's own tool."""
+    with patch("nanobot.security.network.socket.getaddrinfo", _fake_resolve("box.local", ["100.64.0.7"])):
+        ok, err = validate_url_target("http://box.local/path")
+    assert not ok
+    assert "tools.ssrfWhitelist" in err, err
+    assert "100.64.0.7/32" in err, f"the example should be a single host: {err}"
+    assert "operator" in err, f"who can widen it should be named: {err}"
+    assert "MCP" in err, err
+
+
+def test_refusal_does_not_recommend_a_shell():
+    """The shell is a bypass, not a remedy: the refusal must not hand it over."""
+    with patch("nanobot.security.network.socket.getaddrinfo", _fake_resolve("box.local", ["10.4.4.4"])):
+        ok, err = validate_url_target("http://box.local/path")
+    assert not ok
+    lowered = err.lower()
+    assert "curl" not in lowered and "wget" not in lowered, err
+    assert "shell call is not a way round it" in lowered, err
+
+
+def test_metadata_refusal_says_do_not_whitelist():
+    """169.254.0.0/16 is the metadata service; a whitelist there leaks credentials."""
+    with patch(
+        "nanobot.security.network.socket.getaddrinfo",
+        _fake_resolve("metadata.local", ["169.254.169.254"]),
+    ):
+        ok, err = validate_url_target("http://metadata.local/latest/meta-data/")
+    assert not ok
+    assert "169.254.0.0/16" in err, err
+    assert "must not be whitelisted" in err, err
+    assert "tools.ssrfWhitelist" not in err, f"must not offer a whitelist here: {err}"
+
+
+def test_redirect_refusal_carries_the_same_remedy():
+    ok, err = validate_resolved_url("http://10.9.9.9/x")
+    assert not ok
+    assert "10.0.0.0/8" in err, err
+    assert "tools.ssrfWhitelist" in err, err
+
+
+def test_whitelist_still_exempts_a_whitelisted_range():
+    """The remedy must remain true: the range it names is really the way in."""
+    configure_ssrf_whitelist(["100.64.0.0/10"])
+    try:
+        with patch(
+            "nanobot.security.network.socket.getaddrinfo",
+            _fake_resolve("box.local", ["100.64.0.7"]),
+        ):
+            ok, err = validate_url_target("http://box.local/path")
+            assert ok, err
     finally:
         configure_ssrf_whitelist([])

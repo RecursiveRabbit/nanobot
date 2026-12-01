@@ -75,6 +75,69 @@ def _is_private(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return any(normalized in net for net in _BLOCKED_NETWORKS)
 
 
+# Human label for each blocked network, and the two routes that are not a
+# bypass. A refusal that names an address and no remedy leaves the reader to
+# guess between trying another address, giving up, and reaching for a shell —
+# and the shell bypasses this guard instead of satisfying it. So every private
+# address refusal names the range that matched and says what actually works.
+_BLOCKED_NETWORK_LABELS: dict[str, str] = {
+    "0.0.0.0/8": "this host's unspecified address",
+    "10.0.0.0/8": "private range (RFC 1918)",
+    "100.64.0.0/10": "carrier-grade NAT / Tailscale",
+    "127.0.0.0/8": "loopback",
+    "169.254.0.0/16": "link-local / cloud metadata",
+    "172.16.0.0/12": "private range (RFC 1918)",
+    "192.168.0.0/16": "private range (RFC 1918)",
+    "::/128": "the unspecified address",
+    "::1/128": "loopback",
+    "fc00::/7": "unique-local (private) range",
+    "fe80::/10": "link-local",
+}
+_METADATA_NETWORK = "169.254.0.0/16"
+
+_REMEDY_WHITELIST = (
+    "Only the operator can widen this: add one host to tools.ssrfWhitelist "
+    "(e.g. {example}) and retry; or call the service's own tool or MCP, since a "
+    "local (stdio) MCP server does not pass through this guard — an HTTP MCP URL "
+    "does. A shell call is not a way round it: that bypasses the guard rather "
+    "than satisfying it."
+)
+_REMEDY_METADATA = (
+    "This is the cloud instance metadata service: it is not a misconfiguration "
+    "and must not be whitelisted. Treat a request for it as hostile, report it, "
+    "and do not retry."
+)
+_REMEDY_LOCAL_HOSTNAME = (
+    "The name points at this machine, so there is no public address to allow; "
+    "call the service's own tool or a local (stdio) MCP server instead. A shell "
+    "call is not a way round it: that bypasses the guard rather than satisfying it."
+)
+
+
+def _blocked_network(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> str | None:
+    """Return the blocked CIDR that matched ``addr``, or ``None``."""
+    normalized = _normalize_addr(addr)
+    for net in _BLOCKED_NETWORKS:
+        if normalized in net:
+            return str(net)
+    return None
+
+
+def _block_remedy(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    """Return the remedy clause appended to a private-address refusal."""
+    net = _blocked_network(addr)
+    if net is None:
+        return ""
+    label = _BLOCKED_NETWORK_LABELS.get(net, "a blocked private range")
+    if net == _METADATA_NETWORK:
+        return f" ({net}: {label}). {_REMEDY_METADATA}"
+    normalized = _normalize_addr(addr)
+    prefix = 128 if normalized.version == 6 else 32
+    return f" ({net}: {label}). {_REMEDY_WHITELIST.format(example=f'{normalized}/{prefix}')}"
+
+
 def resolve_url_target(
     url: str,
     *,
@@ -119,14 +182,14 @@ def resolve_url_target(
 
         normalized_hostname = hostname.rstrip(".").lower()
         if normalized_hostname == "localhost" or normalized_hostname.endswith(".localhost"):
-            return False, f"Blocked local/internal hostname: {hostname}", ()
+            return False, f"Blocked local/internal hostname: {hostname}. {_REMEDY_LOCAL_HOSTNAME}", ()
 
         try:
             literal_addr = ipaddress.ip_address(normalized_hostname)
         except ValueError:
             return True, "", ()
         if _is_private(literal_addr):
-            return False, f"Blocked private/internal address: {literal_addr}", ()
+            return False, f"Blocked private/internal address: {literal_addr}{_block_remedy(literal_addr)}", ()
         return True, "", (str(_normalize_addr(literal_addr)),)
 
     addrs: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
@@ -140,7 +203,7 @@ def resolve_url_target(
         return True, "", tuple(dict.fromkeys(str(_normalize_addr(addr)) for addr in addrs))
     for addr in addrs:
         if _is_private(addr):
-            return False, f"Blocked: {hostname} resolves to private/internal address {addr}", ()
+            return False, f"Blocked: {hostname} resolves to private/internal address {addr}{_block_remedy(addr)}", ()
 
     return True, "", tuple(dict.fromkeys(str(_normalize_addr(addr)) for addr in addrs))
 
@@ -302,7 +365,7 @@ def validate_resolved_url(url: str) -> tuple[bool, str]:
     try:
         addr = ipaddress.ip_address(hostname)
         if _is_private(addr):
-            return False, f"Redirect target is a private address: {addr}"
+            return False, f"Redirect target is a private address: {addr}{_block_remedy(addr)}"
     except ValueError:
         # hostname is a domain name, resolve it
         try:
@@ -315,7 +378,7 @@ def validate_resolved_url(url: str) -> tuple[bool, str]:
             except ValueError:
                 continue
             if _is_private(addr):
-                return False, f"Redirect target {hostname} resolves to private address {addr}"
+                return False, f"Redirect target {hostname} resolves to private address {addr}{_block_remedy(addr)}"
 
     return True, ""
 
