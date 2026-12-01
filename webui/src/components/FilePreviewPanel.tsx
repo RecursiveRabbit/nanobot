@@ -3,6 +3,8 @@ import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
 import { AlertCircle, ChevronRight, Loader2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { useMediaQuery } from "@/hooks/useMediaQuery";
+
 import { CodeBlock } from "@/components/CodeBlock";
 import { splitFilePath } from "@/components/FileReferenceChip";
 import { ApiError, fetchFilePreview } from "@/lib/api";
@@ -96,6 +98,12 @@ export function FilePreviewPanel({
       : t("filePreview.failed", { defaultValue: "Could not preview this file." }))
     : null;
 
+  // A phone cannot read a 544px split pane beside a chat, and it cannot read unwrapped source
+  // either. Below 1024px the preview takes the whole screen and there is only ever one surface
+  // in front of the reader; the split exists only where there is room for the chat as well
+  // (544px pane + ~480px chat). Ticket #39: Evans, on a phone, could not read a file at all.
+  const narrow = useMediaQuery("(max-width: 1023px)");
+
   return (
     <aside
       aria-label={t("filePreview.aria", { defaultValue: "File preview" })}
@@ -104,18 +112,19 @@ export function FilePreviewPanel({
         "--file-preview-slot-width": !entered || isClosing ? "0px" : `${desktopWidth}px`,
       } as CSSProperties}
       className={cn(
-        "absolute inset-y-0 right-0 z-30 w-[min(100vw,var(--file-preview-slot-width))] overflow-hidden",
-        "transition-[width] duration-300 ease-out will-change-[width]",
-        "md:relative md:z-auto md:w-[var(--file-preview-slot-width)] md:min-w-0 md:shrink-0",
+        "fixed inset-0 z-40 w-screen overflow-hidden",
+        "transition-[width,opacity] duration-300 ease-out will-change-[width]",
+        "lg:relative lg:z-auto lg:w-[var(--file-preview-slot-width)] lg:min-w-0 lg:shrink-0",
         isClosing && "pointer-events-none",
       )}
       data-testid="file-preview-panel"
       data-file-preview-panel
+      data-file-preview-layout={narrow ? "fullscreen" : "split"}
     >
       <div
         className={cn(
-          "absolute inset-y-0 right-0 flex w-[min(100vw,var(--file-preview-width))] flex-col overflow-hidden pb-[env(safe-area-inset-bottom)] md:w-[var(--file-preview-width)] md:pb-0",
-          "border-l border-border/70 bg-background shadow-2xl md:shadow-none",
+          "absolute inset-0 flex w-full flex-col overflow-hidden pb-[env(safe-area-inset-bottom)] lg:w-[var(--file-preview-width)] lg:pb-0",
+          "border-l border-border/70 bg-background shadow-2xl lg:shadow-none",
           "transition-[opacity,transform] duration-300 ease-out will-change-transform",
           !entered || isClosing ? "translate-x-full opacity-0" : "translate-x-0 opacity-100",
           "motion-reduce:translate-x-0",
@@ -126,7 +135,7 @@ export function FilePreviewPanel({
             type="button"
             aria-label={t("filePreview.resize", { defaultValue: "Resize file preview" })}
             className={cn(
-              "group absolute inset-y-0 left-0 z-20 hidden w-3 -translate-x-1/2 cursor-col-resize touch-none md:flex",
+              "group absolute inset-y-0 left-0 z-20 hidden w-3 -translate-x-1/2 cursor-col-resize touch-none lg:flex",
               "items-stretch justify-center focus-visible:outline-none",
             )}
             onPointerDown={onResizeStart}
@@ -243,7 +252,7 @@ export function FilePreviewPanel({
                   chrome="none"
                   highlight
                   showLineNumbers
-                  wrapLongLines={false}
+                  wrapLongLines={narrow}
                   className="min-h-full"
                 />
               </div>
