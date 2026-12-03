@@ -14,6 +14,7 @@ import remarkMath from "remark-math";
 import { Streamdown, type Components, type StreamdownProps } from "streamdown";
 
 import { AttachmentTile } from "@/components/AttachmentTile";
+import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { CodeBlock } from "@/components/CodeBlock";
 import {
   INLINE_TOKEN_HIGHLIGHT_COLOR,
@@ -535,6 +536,12 @@ export default function MarkdownTextRenderer({
 }: MarkdownTextRendererProps) {
   const { t } = useTranslation();
   const [mathPlugin, setMathPlugin] = useState(() => loadedMathPlugin);
+  // A code block either wraps or it is numbered — CodeBlock enforces that, because
+  // react-syntax-highlighter renders every line as `display: flex` when both are asked for and
+  // each syntax token then wraps inside its own box, so a line of prose becomes a row of narrow
+  // token columns. On a phone the wrap is what makes a fence readable, so the numbers give way;
+  // on a wide screen the numbers stay and long lines scroll.
+  const narrow = useMediaQuery("(max-width: 1023px)");
   const needsMath = /\$|\\[([]/.test(children);
   useEffect(() => {
     if (!needsMath || mathPlugin) return;
@@ -562,6 +569,7 @@ export default function MarkdownTextRenderer({
               className="my-3"
               highlight={highlightCode}
               showLineNumbers={code.includes("\n")}
+              wrapLongLines={narrow}
             />
           );
         }
@@ -618,6 +626,7 @@ export default function MarkdownTextRenderer({
               className="my-3"
               highlight={highlightCode}
               showLineNumbers={fence.code.includes("\n")}
+              wrapLongLines={narrow}
             />
           );
         }
@@ -828,7 +837,7 @@ export default function MarkdownTextRenderer({
         );
       },
     }),
-    [highlightCode, onOpenFilePreview, t],
+    [highlightCode, narrow, onOpenFilePreview, t],
   );
 
   return (

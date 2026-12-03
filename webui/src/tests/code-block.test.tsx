@@ -15,15 +15,21 @@ vi.mock("react-syntax-highlighter/dist/esm/prism-async-light", () => ({
     children,
     language,
     style,
+    showLineNumbers,
+    wrapLongLines,
   }: {
     children: string;
     language?: string;
     style: Record<string, unknown>;
+    showLineNumbers?: boolean;
+    wrapLongLines?: boolean;
   }) => (
     <pre
       data-testid="highlighted-code"
       data-language={language}
       data-theme={style === mockedStyles.dark ? "dark" : "light"}
+      data-numbers={String(Boolean(showLineNumbers))}
+      data-wrap={String(Boolean(wrapLongLines))}
     >
       <code>{children}</code>
     </pre>
@@ -39,6 +45,34 @@ vi.mock("react-syntax-highlighter/dist/esm/styles/prism/one-light", () => ({
 }));
 
 describe("CodeBlock", () => {
+  // react-syntax-highlighter gives every line `display: flex` when `wrapLongLines` and
+  // `showLineNumbers` are both true (dist/esm/highlight.js:99). Prism has already split each line
+  // into one span per token, so each token becomes a flex item and wraps inside its own box: a
+  // line of prose renders as a row of narrow token columns. Two call sites were doing exactly
+  // that — the mobile file preview and every multi-line code fence in chat — so the invariant is
+  // enforced in CodeBlock and asserted here.
+  describe("wrap never coexists with line numbers", () => {
+    it("drops line numbers when the block wraps", async () => {
+      render(<CodeBlock code={"a\nb"} language="ts" showLineNumbers wrapLongLines />);
+      const block = await screen.findByTestId("highlighted-code");
+      expect(block).toHaveAttribute("data-numbers", "false");
+      expect(block).toHaveAttribute("data-wrap", "true");
+    });
+
+    it("keeps line numbers when the block does not wrap", async () => {
+      render(<CodeBlock code={"a\nb"} language="ts" showLineNumbers wrapLongLines={false} />);
+      const block = await screen.findByTestId("highlighted-code");
+      expect(block).toHaveAttribute("data-numbers", "true");
+      expect(block).toHaveAttribute("data-wrap", "false");
+    });
+
+    it("wraps by default without line numbers", async () => {
+      render(<CodeBlock code={"a\nb"} language="ts" />);
+      const block = await screen.findByTestId("highlighted-code");
+      expect(block).toHaveAttribute("data-numbers", "false");
+      expect(block).toHaveAttribute("data-wrap", "true");
+    });
+  });
   it("renders and copies a large code block in full without pagination", async () => {
     const user = userEvent.setup();
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -100,6 +134,9 @@ describe("CodeBlock", () => {
           chrome="none"
           highlight={false}
           showLineNumbers
+          // Numbered mode is explicit: a block that wraps drops its numbers, so a test that
+          // asserts the gutter has to ask for the non-wrapping variant.
+          wrapLongLines={false}
         />
       </ThemeProvider>,
     );

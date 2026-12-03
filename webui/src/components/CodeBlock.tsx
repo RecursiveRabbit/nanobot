@@ -191,6 +191,19 @@ export function CodeBlock({
   const syntaxLanguage = normalizeCodeLanguage(language);
   const copyLabel = copied ? t("code.copied") : t("code.copyAria");
 
+  // A block either wraps or it is numbered — never both.
+  //
+  // react-syntax-highlighter special-cases that combination by giving every line element
+  // `display: flex` (dist/esm/highlight.js:99, `if (wrapLongLines & showLineNumbers)`). Prism has
+  // already split the line into one <span> per token, so each token becomes a flex item and each
+  // token's text wraps *inside its own box*: a line of prose stops being a line and becomes a row
+  // of narrow token columns. It reads like broken word-wrap and it is not wrap at all.
+  //
+  // The invariant lives here, once, because two call sites used to pass both props by accident —
+  // the mobile file preview (#39 passed wrapLongLines={narrow} next to showLineNumbers) and every
+  // multi-line code fence in chat (showLineNumbers with wrapLongLines defaulting to true).
+  const numberLines = showLineNumbers && !wrapLongLines;
+
   const onCopy = useCallback(() => {
     void copyTextToClipboard(plainCode).then((ok) => {
       if (!ok) return;
@@ -212,7 +225,7 @@ export function CodeBlock({
         <CodeTextBlock
           code={code}
           chrome={chrome}
-          showLineNumbers={showLineNumbers}
+          showLineNumbers={numberLines}
           testId="ansi-code"
           renderText={renderAnsiText}
         />
@@ -222,7 +235,7 @@ export function CodeBlock({
             <CodeTextBlock
               code={code}
               chrome={chrome}
-              showLineNumbers={showLineNumbers}
+              showLineNumbers={numberLines}
               testId="plain-code-fallback"
             />
           }
@@ -232,7 +245,7 @@ export function CodeBlock({
             code={code}
             isDark={isDark}
             chrome={chrome}
-            showLineNumbers={showLineNumbers}
+            showLineNumbers={numberLines}
             wrapLongLines={wrapLongLines}
           />
         </Suspense>
@@ -240,7 +253,7 @@ export function CodeBlock({
         <CodeTextBlock
           code={code}
           chrome={chrome}
-          showLineNumbers={showLineNumbers}
+          showLineNumbers={numberLines}
           testId="plain-code-fallback"
         />
       )}
