@@ -23,6 +23,7 @@ async def run_local_trigger_queue(
     submit_turn: Callable[[InboundMessage], Awaitable[OutboundMessage | None]] | None = None,
     is_channel_enabled: Callable[[str], bool],
     after_delivery_ok: Callable[[LocalTriggerStore, LocalTrigger, TriggerDelivery, str, Callable], Any] | None = None,
+    is_delivery_stale: Callable[[LocalTrigger, TriggerDelivery], bool] | None = None,
     poll_interval_s: float = 0.5,
     batch_size: int = 20,
 ) -> None:
@@ -30,7 +31,14 @@ async def run_local_trigger_queue(
 
     after_delivery_ok, when given, runs after each successful delivery —
     the Deal session chain (nanobot/agent/deal.py) hangs its three stages
-    off completed folds and completed deal days."""
+    off completed folds and completed deal days.
+
+    is_delivery_stale, when given, is asked before a page is turned into a
+    turn. True means the page must NOT run: it was minted before the thing it
+    was minted for already happened. The delivery is recorded as
+    ``stale-skipped`` and completed, never re-queued — the alternative is a
+    second fold prompt into a session that has just cleared, and the victim of
+    that is a fresh Deal day (the-townline #16, 2026-12-05)."""
     if submit_turn is None:
         raise ValueError("run_local_trigger_queue requires submit_turn")
     logger.info("Local trigger queue started")
@@ -68,6 +76,7 @@ async def run_local_trigger_queue(
                     submit_turn=submit_turn,
                     is_channel_enabled=is_channel_enabled,
                     after_delivery_ok=after_delivery_ok,
+                    is_delivery_stale=is_delivery_stale,
                 )
                 store.complete_delivery(delivery)
             except asyncio.CancelledError as exc:
@@ -154,6 +163,7 @@ async def _deliver_delivery(
     submit_turn: Callable[[InboundMessage], Awaitable[OutboundMessage | None]],
     is_channel_enabled: Callable[[str], bool],
     after_delivery_ok: Callable[[LocalTriggerStore, LocalTrigger, TriggerDelivery, str, Callable], Any] | None = None,
+    is_delivery_stale: Callable[[LocalTrigger, TriggerDelivery], bool] | None = None,
 ) -> None:
     trigger = store.get(delivery.trigger_id)
     if trigger is None:
@@ -162,6 +172,27 @@ async def _deliver_delivery(
         raise _TerminalDeliveryError("trigger is disabled")
     if not is_channel_enabled(trigger.channel):
         raise _TerminalDeliveryError(f"target channel is not enabled: {trigger.channel}")
+
+    # The last inch of the duplicate-fold guard. The beat will not mint a second
+    # page while one is on file, and it holds a queued page the session has
+    # already folded past; this catches the page that was already CLAIMED when
+    # the goodnight landed. Delivering it would fold a resident that has just
+    # cleared — one wasted turn at best, a cleared fresh Deal day at worst.
+    if is_delivery_stale is not None and is_delivery_stale(trigger, delivery):
+        logger.warning(
+            "Trigger: skipping delivery {} for {}: the session folded after this "
+            "page was minted (stale-skipped, not re-queued)",
+            delivery.id,
+            delivery.trigger_id,
+        )
+        _write_delivery_run_record(
+            store,
+            delivery,
+            trigger=trigger,
+            status="stale-skipped",
+            error="session folded after this page was minted",
+        )
+        return
 
     store.write_delivery_run_record(delivery, trigger=trigger, status="processing")
     msg = InboundMessage(

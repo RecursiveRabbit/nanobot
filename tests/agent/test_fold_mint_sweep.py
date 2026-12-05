@@ -106,6 +106,12 @@ def rig(tmp_path: Path):
             "DAILY_COMPACTION_STATE_DIR": str(state_dir),
             "DAILY_COMPACTION_GATEWAY_CONFIG": str(cfg),
             "DAILY_COMPACTION_NOTIFY": "0",
+            # The rig is a fixture, not the world. Without this the 05:00-only
+            # safety gate refuses every run outside the 05:00 hour, which is
+            # every hour a human would run these — seven rows here were red for
+            # nineteen hours a day and nothing said why (found 2026-12-05). The
+            # gate has its own row in test_fold_retry_sweep.py, run without it.
+            "DAILY_COMPACTION_FORCE": "1",
         })
         if dry:
             env["DAILY_COMPACTION_DRY_RUN"] = "1"

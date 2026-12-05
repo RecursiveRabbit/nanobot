@@ -4,6 +4,7 @@ import asyncio
 import signal
 from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,6 +14,7 @@ from rich.console import Console
 
 from nanobot import __logo__, __version__
 from nanobot.agent import deal
+from nanobot.agent.goodnight import is_fold_delivery
 from nanobot.agent.hook import AgentHook, AgentRunHookContext
 from nanobot.agent.hooks import create_file_edit_activity_hook
 from nanobot.agent.loop import AgentLoop
@@ -89,6 +91,51 @@ async def _watch_webui_dev_server(
         if shutdown_event.is_set():
             return
         server.ensure_running()
+
+
+def _goodnight_epoch_ms(value: Any) -> int:
+    """A session's ``_last_goodnight`` stamp as epoch milliseconds, or 0.
+
+    Naive stamps are the house's shape (``2026-11-26T07:09:59``) and are local
+    time; an unparseable or absent stamp is 0, which reads as "no goodnight"
+    and therefore never makes a page stale.
+    """
+    if not value:
+        return 0
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return 0
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    return int(parsed.timestamp() * 1000)
+
+
+def _fold_page_is_stale(session_manager: Any, trigger: Any, delivery: Any) -> bool:
+    """True when this FOLD page was minted before the session's last goodnight.
+
+    The last inch of the duplicate-fold guard (#16, 2026-12-05): the beat will
+    not mint a second page while one is on file and holds a queued page the
+    session has already folded past; this catches the page that was already
+    claimed when the goodnight landed. Only fold deliveries are considered —
+    a wake or notify page is not made stale by a fold.
+
+    The read is metadata-only and a miss is False, so a session that cannot be
+    read never causes a skip.
+    """
+    if not is_fold_delivery(getattr(trigger, "sender_id", None)):
+        return False
+    session_key = getattr(trigger, "session_key", None)
+    if not session_key:
+        return False
+    try:
+        metadata = session_manager.read_session_metadata(session_key) or {}
+    except Exception:
+        logger.exception("Fold-page staleness check failed for {}", session_key)
+        return False
+    goodnight_ms = _goodnight_epoch_ms(metadata.get("_last_goodnight"))
+    created_ms = int(getattr(delivery, "created_at_ms", 0) or 0)
+    return bool(goodnight_ms and created_ms and goodnight_ms > created_ms)
 
 
 def _signal_name(signum: int) -> str:
@@ -910,6 +957,9 @@ def _run_gateway(
                         store=trigger_store,
                         submit_turn=agent.submit_local_trigger_turn,
                         is_channel_enabled=lambda name: channels.get_channel(name) is not None,
+                        is_delivery_stale=lambda trigger, delivery: _fold_page_is_stale(
+                            session_manager, trigger, delivery
+                        ),
                         after_delivery_ok=lambda store, trigger, delivery, response_text, submit_turn: (
                             deal.chain_after_delivery(
                                 store=store,

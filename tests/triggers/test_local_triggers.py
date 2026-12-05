@@ -388,6 +388,97 @@ async def test_local_trigger_queue_rejects_unavailable_target_channel(tmp_path: 
 
 
 @pytest.mark.asyncio
+async def test_a_fold_page_the_session_already_folded_past_is_skipped(tmp_path: Path) -> None:
+    # #16, the last inch (2026-12-05). The beat will not mint a second page while
+    # one is on file and holds a queued page the session has folded past; this is
+    # the page that was already CLAIMED when the goodnight landed. Delivering it
+    # would fold a resident that has just cleared — a cleared fresh Deal day.
+    # Recorded as stale-skipped and COMPLETED: never re-queued, because a
+    # re-queued stale page comes back forever.
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="compact-websocket-chat-1",
+        channel="websocket",
+        chat_id="chat-1",
+        session_key="websocket:chat-1",
+        sender_id="daily-compaction",
+    )
+    delivery = store.enqueue(trigger.id, "It's time for the fold.")
+    submitted: list[InboundMessage] = []
+
+    async def _submit_turn(msg: InboundMessage):
+        submitted.append(msg)
+        return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id, content="done")
+
+    task = asyncio.create_task(
+        run_local_trigger_queue(
+            store=store,
+            submit_turn=_submit_turn,
+            is_channel_enabled=_channel_is_enabled,
+            is_delivery_stale=lambda _trigger, _delivery: True,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        for _ in range(100):
+            if not (store.processing_dir / f"{delivery.created_at_ms}-{delivery.id}.json").exists() \
+                    and not any(store.inbox_dir.glob("*.json")):
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    assert submitted == []                      # the turn never ran
+    assert store.claim_deliveries() == []       # the page was completed, not re-queued
+    record = _read_run_record(store, delivery.id)
+    assert record["status"] == "stale-skipped"
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_fold_page_is_still_delivered(tmp_path: Path) -> None:
+    # The control that makes the row above a measurement: the same trigger and the
+    # same page with a staleness check that says "not stale" must run normally.
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="compact-websocket-chat-1",
+        channel="websocket",
+        chat_id="chat-1",
+        session_key="websocket:chat-1",
+        sender_id="daily-compaction",
+    )
+    delivery = store.enqueue(trigger.id, "It's time for the fold.")
+    submitted: list[InboundMessage] = []
+
+    async def _submit_turn(msg: InboundMessage):
+        submitted.append(msg)
+        return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id, content="done")
+
+    task = asyncio.create_task(
+        run_local_trigger_queue(
+            store=store,
+            submit_turn=_submit_turn,
+            is_channel_enabled=_channel_is_enabled,
+            is_delivery_stale=lambda _trigger, _delivery: False,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        for _ in range(100):
+            if submitted:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    assert len(submitted) == 1
+    assert _read_run_record(store, delivery.id)["status"] == "ok"
+
+
+@pytest.mark.asyncio
 async def test_local_trigger_queue_waits_for_submitted_turn_before_ack(
     tmp_path: Path,
 ) -> None:
