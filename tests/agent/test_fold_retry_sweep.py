@@ -115,7 +115,7 @@ def rig(tmp_path: Path):
     cfg = tmp_path / "gateway-config.json"
     cfg.write_text("{}")
 
-    def run(*, dry: bool = False, retry: bool = False) -> subprocess.CompletedProcess:
+    def run(*, dry: bool = False, retry: bool = False, force: bool = True) -> subprocess.CompletedProcess:
         env = dict(os.environ)
         env.update({
             "DAILY_COMPACTION_SESS_DIR": str(sess_dir),
@@ -125,6 +125,14 @@ def rig(tmp_path: Path):
             "DAILY_COMPACTION_GATEWAY_CONFIG": str(cfg),
             "DAILY_COMPACTION_NOTIFY": "0",
         })
+        # The rig is a fixture, not the world: an 05:00-only safety gate must not
+        # decide whether a ledger row can be observed. Without this, five rows in
+        # this file were red for every hour but five in the morning — found
+        # 2026-12-05 when the gate turned them red and nothing said why. The gate
+        # has its own row below, and that one runs WITHOUT the force.
+        env.pop("DAILY_COMPACTION_FORCE", None)
+        if force:
+            env["DAILY_COMPACTION_FORCE"] = "1"
         if dry:
             env["DAILY_COMPACTION_DRY_RUN"] = "1"
         argv = ["bash", str(SWEEP)] + (["--retry"] if retry else [])
@@ -258,6 +266,107 @@ def test_in_flight_delivery_is_never_duplicated(rig):
     assert len(_deliveries(rig["trig_dir"])) == 1  # still exactly one
     assert KEY in _ledger(rig)  # entry kept for the next beat
     assert "coalesced" in _sweep_log(rig)
+
+
+def test_an_old_page_on_file_still_suppresses_a_second_delivery(rig):
+    # 2026-12-04, live: the in-flight set aged out at a hard 3h while the batch
+    # was still draining (3h25m), so a page that was still QUEUED stopped
+    # counting as in flight and a SECOND fold delivery was minted for the same
+    # session. Its victim is a fresh Deal day, not only a delayed fold.
+    # A page on file is a page that may still run; its age is not a licence to
+    # mint another. The wait must name the age rather than say "in flight".
+    path = _write_session(rig["sess_dir"], KEY)
+    _age(path)
+    _arm(rig, path)
+    old_ms = int((time.time() - 4 * 3600) * 1000)
+    (rig["trig_dir"] / "inbox" / f"{old_ms}-existing.json").write_text(json.dumps({
+        "id": "existing", "triggerId": TID, "content": REAL_FOLD_PROMPT,
+        "createdAtMs": old_ms, "attempts": 0, "lastError": None}))
+    r = rig["run"](retry=True)
+    assert r.returncode == 0, r.stderr
+    got = _deliveries(rig["trig_dir"])
+    assert len(got) == 1, "a second delivery was minted for a session with a page on file"
+    assert got[0]["id"] == "existing"
+    assert KEY in _ledger(rig)  # entry kept for the next beat
+    log = _sweep_log(rig)
+    assert "coalesced" in log
+    assert "on file" in log  # the age is named, not hidden behind "in flight"
+
+
+def test_a_gateway_shaped_page_on_file_suppresses_a_second_delivery(rig):
+    # TWO SHAPES ON DISK. The beat mints flat pages; the gateway writes
+    # {"version": 1, "delivery": {...}}. Duplicate suppression read
+    # .get("triggerId") on the raw file, so a gateway-enqueued page was
+    # invisible to it. A fold page sent through the trigger API is exactly that
+    # shape, and it must suppress a second delivery just like a flat one.
+    path = _write_session(rig["sess_dir"], KEY)
+    _age(path)
+    _arm(rig, path)
+    old_ms = int((time.time() - 4 * 3600) * 1000)
+    (rig["trig_dir"] / "inbox" / f"{old_ms}-nested.json").write_text(json.dumps({
+        "version": 1,
+        "delivery": {
+            "id": "nested", "triggerId": TID, "content": REAL_FOLD_PROMPT,
+            "createdAtMs": old_ms, "attempts": 0, "lastError": None}}))
+    r = rig["run"](retry=True)
+    assert r.returncode == 0, r.stderr
+    got = _deliveries(rig["trig_dir"])
+    assert [d.get("id") or (d.get("delivery") or {}).get("id") for d in got] == ["nested"]
+    assert "coalesced" in _sweep_log(rig)
+
+
+def test_a_queued_page_older_than_the_goodnight_is_held_not_delivered(rig):
+    # The guard for the duplicate-fold half. Once a session's goodnight is NEWER
+    # than a queued fold page's createdAt, that page must not fold the resident
+    # again: the fold it was minted for already happened. Hold it (reversible,
+    # named) — never delete it, because a page is somebody's record.
+    # Inbox only: a page in processing/ is either running or #16's recovery's.
+    gn = datetime.now().isoformat()
+    path = _write_session(rig["sess_dir"], KEY, goodnight=gn)
+    _age(path)
+    _arm(rig, path, first_ago_s=7200)
+    old_ms = int((time.time() - 2 * 3600) * 1000)
+    (rig["trig_dir"] / "inbox" / f"{old_ms}-stale.json").write_text(json.dumps({
+        "id": "stale", "triggerId": TID, "content": REAL_FOLD_PROMPT,
+        "createdAtMs": old_ms, "attempts": 0, "lastError": None}))
+    r = rig["run"](retry=True)
+    assert r.returncode == 0, r.stderr
+    assert _deliveries(rig["trig_dir"]) == []
+    held = list((rig["trig_dir"] / "held").glob("*stale*"))
+    assert len(held) == 1, "the stale page was not held"
+    assert "stale" in _sweep_log(rig).lower()
+
+
+def test_a_page_newer_than_the_goodnight_is_left_alone(rig):
+    # The control that makes the row above a measurement: a goodnight OLDER than
+    # the page means the page is the current fold, not a duplicate of a finished
+    # one. It must survive untouched, in the inbox, with nothing held.
+    gn = (datetime.now() - timedelta(hours=2)).isoformat()
+    path = _write_session(rig["sess_dir"], KEY, goodnight=gn)
+    _age(path)
+    now_ms = int(time.time() * 1000)
+    (rig["trig_dir"] / "inbox" / f"{now_ms}-fresh.json").write_text(json.dumps({
+        "id": "fresh", "triggerId": TID, "content": REAL_FOLD_PROMPT,
+        "createdAtMs": now_ms, "attempts": 0, "lastError": None}))
+    r = rig["run"](retry=True)
+    assert r.returncode == 0, r.stderr
+    assert [d["id"] for d in _deliveries(rig["trig_dir"])] == ["fresh"]
+    assert list((rig["trig_dir"] / "held").glob("*")) == []
+
+
+def test_the_off_window_gate_refuses_without_the_force(rig):
+    # The 2026-11-25 gate ("running it now folds the house") had no row at all
+    # until 2026-12-05, when it was found by turning five unrelated ledger rows
+    # red. That absence is the point: a safety control nobody tests is a control
+    # nobody can see fail. Non-interactive + no force + outside 05:00 must refuse
+    # with exit 3 and enqueue nothing.
+    if time.localtime().tm_hour == 5:
+        pytest.skip("inside the 05:00 window; the gate is designed to pass here")
+    _write_session(rig["sess_dir"], KEY)
+    r = rig["run"](force=False)
+    assert r.returncode == 3, (r.returncode, r.stderr)
+    assert "outside the 05:00 window" in r.stderr
+    assert _deliveries(rig["trig_dir"]) == []
 
 
 def test_goodnight_cancels_every_pending_retry(rig):
