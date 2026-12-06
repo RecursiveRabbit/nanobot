@@ -73,6 +73,32 @@ describe("CodeBlock", () => {
       expect(block).toHaveAttribute("data-wrap", "true");
     });
   });
+  // #64 Part 1: the file preview asks for numbers AND wrapping, and gets both, because the
+  // rows are ours. Chat call sites do not pass this prop and are unchanged — that is the
+  // control in the second test. The layout claim (overflow 0 px at 390 px) is measured in a
+  // real browser by the harness in memory/work/2026-12-06-64-ui-harness-entry.tsx; these two
+  // rows pin the structure that makes it possible.
+  describe("numbered AND wrapped, when the caller opts in", () => {
+    it("renders a gutter beside wrapping text", () => {
+      const { container } = render(
+        <CodeBlock code={"a\nb\nc"} highlight={false} showLineNumbers wrapLongLines numberLinesWhenWrapped />,
+      );
+      expect(container.querySelectorAll("[data-code-gutter]").length).toBe(3);
+      expect(container.querySelectorAll("[data-code-line]").length).toBe(3);
+      // the row must not be forced to its content width, or there is nothing to wrap into
+      expect(container.querySelector("[data-code-line]")?.className).not.toContain("min-w-max");
+      const pre = container.querySelector("pre");
+      expect(pre?.className).toContain("overflow-x-hidden");
+    });
+
+    it("leaves chat fences alone: no gutter unless the caller asks", () => {
+      const { container } = render(
+        <CodeBlock code={"a\nb\nc"} highlight={false} showLineNumbers wrapLongLines />,
+      );
+      expect(container.querySelectorAll("[data-code-gutter]").length).toBe(0);
+    });
+  });
+
   it("renders and copies a large code block in full without pagination", async () => {
     const user = userEvent.setup();
     const writeText = vi.fn().mockResolvedValue(undefined);

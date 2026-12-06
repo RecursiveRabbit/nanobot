@@ -253,6 +253,7 @@ export function FilePreviewPanel({
                   highlight
                   showLineNumbers
                   wrapLongLines={narrow}
+                  numberLinesWhenWrapped
                   className="min-h-full"
                 />
               </div>
