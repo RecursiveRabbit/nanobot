@@ -56,6 +56,7 @@ from nanobot.session.session_handles import (
     session_handle_for_name,
 )
 from nanobot.session.session_messages import (
+    PERSISTED_ENVELOPE_KEY,
     SESSION_MESSAGE_METADATA_KEY,
     SessionMessageEnvelope,
     session_message_envelope,
@@ -549,13 +550,13 @@ class SessionMessageStatusTool(Tool):
             if session is not None:
                 for message in session.messages:
                     # A delivered session message persists its envelope at the top level under
-                    # `message_metadata` (agent/loop.py writes `extra["message_metadata"]`);
-                    # `metadata` is only the attribute name on a live request object. Read the
-                    # persisted key first and keep the old one so any row that ever used it
-                    # still resolves. Same fault shape as a tool reading the right record
-                    # through the wrong field: the branch was unreachable, not flaky.
+                    # `PERSISTED_ENVELOPE_KEY` (written by agent/loop.py); `metadata` is only the
+                    # attribute name on a live request object. Read the persisted key first and
+                    # keep the old one so any row that ever used it still resolves. Both sides now
+                    # name the same constant, because #71 was each side spelling its own literal
+                    # and the fixture agreeing with the reader.
                     envelope = session_message_envelope(
-                        message.get("message_metadata") or message.get("metadata")
+                        message.get(PERSISTED_ENVELOPE_KEY) or message.get("metadata")
                     )
                     if envelope is not None and envelope["message_id"] == message_id:
                         written = message.get("timestamp") or "an unrecorded moment"

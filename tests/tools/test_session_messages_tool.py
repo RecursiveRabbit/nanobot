@@ -18,6 +18,7 @@ from nanobot.config.schema import ToolsConfig
 from nanobot.session.manager import SessionManager
 from nanobot.session.session_handles import SessionHandle, SessionHandleResolver
 from nanobot.session.session_messages import (
+    PERSISTED_ENVELOPE_KEY,
     SESSION_MESSAGE_METADATA_KEY,
     session_message_envelope,
 )
@@ -461,6 +462,13 @@ async def test_status_says_pending_with_its_age_before_the_target_has_it(tmp_pat
     assert "Queued " in answer and "s ago" in answer
 
 
+def test_the_persisted_envelope_key_is_a_stored_format_not_an_identifier() -> None:
+    """The row key is shared by the writer (`agent/loop.py`) and this reader, and it is a wire
+    format: rows already on disk carry it. Renaming the CONSTANT is free and the type checker
+    finds every site; changing its VALUE changes what is stored, so it fails here first."""
+    assert PERSISTED_ENVELOPE_KEY == "message_metadata"
+
+
 @pytest.mark.asyncio
 async def test_status_says_delivered_from_the_targets_own_record(tmp_path: Path) -> None:
     """Arrival is arrival: the id is in that session's messages, not in a promise.
@@ -478,7 +486,7 @@ async def test_status_says_delivered_from_the_targets_own_record(tmp_path: Path)
 
     inbound = await bus.consume_inbound()
     session = sessions.get_or_create("telegram:target")
-    session.add_message("user", inbound.content, message_metadata=inbound.metadata)
+    session.add_message("user", inbound.content, **{PERSISTED_ENVELOPE_KEY: inbound.metadata})
     sessions.save(session)
 
     written = session.messages[-1]

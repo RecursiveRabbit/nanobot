@@ -102,6 +102,7 @@ from nanobot.session.recovery import (
     restore_pending_interruption,
     restore_runtime_checkpoint,
 )
+from nanobot.session.session_messages import PERSISTED_ENVELOPE_KEY
 from nanobot.session.summary import (
     SessionSummary,
     SessionSummaryCheckpoint,
@@ -822,7 +823,10 @@ class AgentLoop:
                 # so the transcript — and any reader of it — knows who spoke.
                 # Runtime-context block OBJECTS are not serializable; their
                 # rendered form is already persisted via runtime_context_meta.
-                extra["message_metadata"] = {
+                # The key is shared with the reader in agent/tools/session_messages.py:
+                # `PERSISTED_ENVELOPE_KEY`, because #71 was one side spelling a name the
+                # other side did not.
+                extra[PERSISTED_ENVELOPE_KEY] = {
                     k: v
                     for k, v in dict(msg.metadata).items()
                     if k != RUNTIME_CONTEXT_INPUT_META

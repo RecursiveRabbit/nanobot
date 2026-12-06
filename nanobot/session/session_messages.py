@@ -10,6 +10,15 @@ from nanobot.session.session_handles import normalize_session_handle
 
 SESSION_MESSAGE_METADATA_KEY = "_session_message"
 
+# The key a DELIVERED message's envelope is persisted under, on the stored row itself. This is a
+# wire format shared by two files: `agent/loop.py` writes it, `agent/tools/session_messages.py`
+# reads it. It lives here as a constant and not as two literals because the whole of #71 was one
+# side spelling a name the other side did not, over a fixture that agreed with the reader — the
+# Delivered branch was unreachable for every message ever delivered and the test was green.
+# Renaming the NAME is safe and the type checker will find every site; changing the VALUE changes
+# what is already on disk, which is a format migration and not a rename.
+PERSISTED_ENVELOPE_KEY = "message_metadata"
+
 _MAX_SESSION_KEY_CHARS = 512
 _MESSAGE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
