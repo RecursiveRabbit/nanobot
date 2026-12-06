@@ -548,7 +548,15 @@ class SessionMessageStatusTool(Tool):
                 session = None
             if session is not None:
                 for message in session.messages:
-                    envelope = session_message_envelope(message.get("metadata"))
+                    # A delivered session message persists its envelope at the top level under
+                    # `message_metadata` (agent/loop.py writes `extra["message_metadata"]`);
+                    # `metadata` is only the attribute name on a live request object. Read the
+                    # persisted key first and keep the old one so any row that ever used it
+                    # still resolves. Same fault shape as a tool reading the right record
+                    # through the wrong field: the branch was unreachable, not flaky.
+                    envelope = session_message_envelope(
+                        message.get("message_metadata") or message.get("metadata")
+                    )
                     if envelope is not None and envelope["message_id"] == message_id:
                         written = message.get("timestamp") or "an unrecorded moment"
                         return (

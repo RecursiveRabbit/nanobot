@@ -463,7 +463,39 @@ async def test_status_says_pending_with_its_age_before_the_target_has_it(tmp_pat
 
 @pytest.mark.asyncio
 async def test_status_says_delivered_from_the_targets_own_record(tmp_path: Path) -> None:
-    """Arrival is arrival: the id is in that session's messages, not in a promise."""
+    """Arrival is arrival: the id is in that session's messages, not in a promise.
+
+    The row is written the way the house writes it. `agent/loop.py` persists the
+    envelope as `extra["message_metadata"]`, so a delivered message carries a
+    top-level `message_metadata` and no `metadata` at all. This test used to build
+    the row with `metadata=`, i.e. it agreed with the reader's mistake and went
+    green over an unreachable branch — a fixture and its subject sharing one wrong
+    idea. The key set is asserted so a rename on either side breaks here.
+    """
+    sessions, bus, send, status = _rig(tmp_path)
+    target = _handle(sessions, "telegram:target")
+    message_id = _message_id(await _send(send, target))
+
+    inbound = await bus.consume_inbound()
+    session = sessions.get_or_create("telegram:target")
+    session.add_message("user", inbound.content, message_metadata=inbound.metadata)
+    sessions.save(session)
+
+    written = session.messages[-1]
+    assert "message_metadata" in written
+    assert "metadata" not in written
+
+    answer = await status.execute(message_id=message_id)
+
+    assert answer.startswith("Delivered:")
+    assert message_id in answer
+    assert f"@{target.name}'s record" in answer
+
+
+@pytest.mark.asyncio
+async def test_status_still_reads_a_row_that_used_the_old_key(tmp_path: Path) -> None:
+    """The fallback is part of the fix, not a courtesy: any row that ever persisted
+    the envelope under `metadata` must still resolve, or the repair drops history."""
     sessions, bus, send, status = _rig(tmp_path)
     target = _handle(sessions, "telegram:target")
     message_id = _message_id(await _send(send, target))
@@ -477,7 +509,47 @@ async def test_status_says_delivered_from_the_targets_own_record(tmp_path: Path)
 
     assert answer.startswith("Delivered:")
     assert message_id in answer
-    assert f"@{target.name}'s record" in answer
+
+
+@pytest.mark.asyncio
+async def test_status_says_pending_for_a_row_with_neither_key(tmp_path: Path) -> None:
+    """A row with no envelope at all is Pending, not Delivered and not a crash:
+    plenty of user rows are ordinary conversation."""
+    sessions, _bus, send, status = _rig(tmp_path)
+    target = _handle(sessions, "telegram:target")
+    message_id = _message_id(await _send(send, target))
+
+    session = sessions.get_or_create("telegram:target")
+    session.add_message("user", "ordinary conversation, no envelope")
+    sessions.save(session)
+
+    answer = await status.execute(message_id=message_id)
+
+    assert answer.startswith("Pending:")
+    assert "not in @" in answer
+
+
+@pytest.mark.asyncio
+async def test_status_says_pending_for_a_malformed_envelope(tmp_path: Path) -> None:
+    """A truncated or hand-edited envelope is Pending. The validator already refuses
+    it; this pins that the refusal lands as a status and not as an exception inside
+    a status tool."""
+    sessions, _bus, send, status = _rig(tmp_path)
+    target = _handle(sessions, "telegram:target")
+    message_id = _message_id(await _send(send, target))
+
+    session = sessions.get_or_create("telegram:target")
+    session.add_message(
+        "user",
+        "a row whose envelope lost its fields",
+        message_metadata={SESSION_MESSAGE_METADATA_KEY: {"message_id": message_id}},
+    )
+    sessions.save(session)
+
+    answer = await status.execute(message_id=message_id)
+
+    assert answer.startswith("Pending:")
+    assert "Delivered" not in answer
 
 
 @pytest.mark.asyncio
