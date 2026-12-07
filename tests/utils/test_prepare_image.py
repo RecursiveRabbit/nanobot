@@ -85,3 +85,39 @@ class TestMimeMatchesBytes:
             f"declared {out_mime} but the bytes do not start with "
             f"{declared_magic!r}: {prepared[:12]!r}"
         )
+
+
+class TestFallbacksLoseNothing:
+    """The two branches that keep this change safe for every channel.
+
+    Neither had coverage before: a frame that will not parse, and a host with no
+    Pillow. Both must reach the model byte-identical with a note saying so -- a
+    silent pass-through is a resize nobody was told about, and dropping the
+    image would be a delivery failure invented by the preparation step.
+    """
+
+    def test_unparseable_bytes_pass_through_with_a_note(self):
+        raw = b"\x89PNG\r\n\x1a\nfake-png-data"
+        prepared, mime, notes = prepare_image_for_model(raw, "image/png")
+        assert prepared == raw, "bytes must not be altered"
+        assert mime == "image/png", "the declared type still describes the bytes"
+        assert any("could not be prepared" in n for n in notes)
+        assert any("passed through unmodified" in n for n in notes)
+
+    def test_missing_pillow_is_a_note_not_a_failure(self, monkeypatch):
+        import builtins
+
+        real_import = builtins.__import__
+
+        def no_pil(name, *args, **kwargs):
+            if name == "PIL" or name.startswith("PIL."):
+                raise ImportError("PIL not installed")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", no_pil)
+        raw = _encode(_rgb(), "PNG")
+        prepared, mime, notes = prepare_image_for_model(raw, "image/png")
+        assert prepared == raw
+        assert mime == "image/png"
+        assert any("pillow unavailable" in n for n in notes)
+

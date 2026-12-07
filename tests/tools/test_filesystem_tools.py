@@ -13,6 +13,19 @@ from nanobot.agent.tools.filesystem import (
 # ReadFileTool
 # ---------------------------------------------------------------------------
 
+# A real 1x1 white PNG. The fixture used to be b"\x89PNG\r\n\x1a\nfake-png-data"
+# -- a header followed by junk -- which read fine while nothing parsed it. Now
+# prepare_image_for_model does, so a fake frame takes the "could not be
+# prepared" branch and the caption grows a note. That is correct behaviour and
+# the wrong fixture for a test named "returns multimodal blocks"; the
+# unparseable branch is covered in tests/utils/test_prepare_image.py.
+_ONE_PIXEL_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xff\xff?\x00"
+    b"\x05\xfe\x02\xfe\r\xefF\xb8\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
 class TestReadFileTool:
 
     @pytest.fixture()
@@ -60,7 +73,7 @@ class TestReadFileTool:
     @pytest.mark.asyncio
     async def test_image_file_returns_multimodal_blocks(self, tool, tmp_path):
         f = tmp_path / "pixel.png"
-        f.write_bytes(b"\x89PNG\r\n\x1a\nfake-png-data")
+        f.write_bytes(_ONE_PIXEL_PNG)
 
         result = await tool.execute(path=str(f))
 
@@ -68,7 +81,12 @@ class TestReadFileTool:
         assert result[0]["type"] == "image_url"
         assert result[0]["image_url"]["url"].startswith("data:image/png;base64,")
         assert result[0]["_meta"]["path"] == str(f)
-        assert result[1] == {"type": "text", "text": f"(Image file: {f})"}
+        # The base caption is fixed. Anything appended to it is a preparation
+        # note (downscaled / re-encoded / pillow unavailable), which is also
+        # recorded structurally in _meta["notes"], so this asserts the contract
+        # without pinning the set of notes.
+        assert result[1]["type"] == "text"
+        assert result[1]["text"].startswith(f"(Image file: {f})")
 
     @pytest.mark.asyncio
     async def test_file_not_found(self, tool, tmp_path):
