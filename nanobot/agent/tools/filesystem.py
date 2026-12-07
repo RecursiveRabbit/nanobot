@@ -250,7 +250,11 @@ def _builtin_skill_read_path(path: str) -> Path | None:
 
 @tool_parameters(
     tool_parameters_schema(
-        path=StringSchema("The file path to read"),
+        path=StringSchema(
+            "The file path to read. An image returns as native image content "
+            "(JPEG, PNG, GIF, WEBP), EXIF orientation applied, downscaled to a "
+            "1600 px long edge; the largest readable file is 100 MiB."
+        ),
         offset=IntegerSchema(
             description="1-based text or extracted-document line (default 1)",
             minimum=1,
@@ -282,14 +286,18 @@ class ReadFileTool(_FsTool):
 
     @property
     def description(self) -> str:
+        # 159 of 160. The budget is real (see
+        # tests/tools/test_tool_descriptions.py) and `[image not delivered:
+        # <path>]` is 29 of those characters because it is quoted verbatim —
+        # that token is the instrument an agent reads to learn a picture did
+        # not arrive, so it may not be paraphrased. Everything about *how* an
+        # image is prepared (EXIF, the 1600 px ceiling, 100 MiB) lives in the
+        # `path` parameter help instead: it is a fact about the result, not a
+        # decision the caller makes.
         return (
             "Read text, images, PDFs, and Office documents by path. "
-            "Text is line-numbered; use offset/limit or pages for targeted ranges. "
-            "Images are returned as native image content (JPEG, PNG, GIF, WEBP), "
-            "EXIF orientation applied, downscaled to a 1600 px long edge; the "
-            "largest readable file is 100 MiB. If the bytes cannot be delivered "
-            "the result says '[image not delivered: <path>]' rather than a path "
-            "that reads as though the picture arrived."
+            "Line-numbered; offset/limit or pages for targeted ranges. "
+            "If undelivered: [image not delivered: <path>]."
         )
 
     @property

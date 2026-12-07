@@ -30,6 +30,19 @@ def test_coding_tool_descriptions_steer_editing_priority() -> None:
 
 
 def test_coding_tool_descriptions_steer_discovery() -> None:
+    """The steers an agent needs before choosing a tool, short enough to be read.
+
+    These numbers are not a budget in the financial sense. They are the lengths
+    at which the steers still fit alongside whatever has to be quoted verbatim.
+    read_file's 160 holds three steers -- what it reads, that text is
+    line-numbered, that ranges are targeted -- plus the literal token
+    `[image not delivered: <path>]`, which is 29 of those characters because a
+    paraphrase stops it being the thing an agent sees in a failed result.
+
+    So if a tool needs more room, make the argument here next to the reason, not
+    against a raised digit. A number in a test is not a check until it says what
+    it is checking.
+    """
     read_file = ReadFileTool().description.lower()
     find_files = FindFilesTool().description.lower()
     grep = GrepTool().description.lower()
