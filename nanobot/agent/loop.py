@@ -1351,6 +1351,19 @@ class AgentLoop:
                     if isinstance(metadata_value, dict)
                     else {}
                 )
+                # #136: the mid-turn persist path must record the SAME two things
+                # the direct path records (below, and loop.py:826-836), or a
+                # reader of the record cannot tell WHICH message arrived. Without
+                # the envelope the row carries the speaker and the text but no
+                # identity, and `session_message_status` answers Pending for a
+                # message whose text is verifiably in the record — #71's cost, on
+                # the path a sender meets most often in this house.
+                if metadata:
+                    row[PERSISTED_ENVELOPE_KEY] = {
+                        k: v
+                        for k, v in metadata.items()
+                        if k != RUNTIME_CONTEXT_INPUT_META
+                    }
                 if pending_msg.is_user_input:
                     scope = self.workspace_scopes.for_turn(
                         channel=pending_msg.channel,
@@ -1377,6 +1390,22 @@ class AgentLoop:
                     row["content"], runtime_marker = append_runtime_context(
                         user_content,
                         blocks,
+                        # #136: same owner the direct path stamps. Without it the
+                        # injected row has a runtime-context marker nobody can
+                        # attribute, which is the second half of the diagnostic
+                        # on the filed defect.
+                        owner={
+                            "session": (
+                                session.key
+                                if session is not None
+                                else active_session_key
+                            ),
+                            "handle": (
+                                (session.metadata or {}).get("session_handle")
+                                if session is not None
+                                else None
+                            ),
+                        },
                     )
                     if runtime_marker is not None:
                         row["_meta"] = {
