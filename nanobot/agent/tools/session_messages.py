@@ -291,15 +291,29 @@ class SendSessionMessageTool(Tool):
             return ToolResult.error(f"Error: {exc}")
         # Truthful at the only moment this call can know anything: the message is
         # queued. Arrival is a separate fact and has its own question.
+        #
+        # Custody is a THIRD fact, and it is bounded (#135). The inbound queue is
+        # an in-process asyncio.Queue (bus/queue.py:35) and shutdown flushes
+        # sessions, not the queue (cli/gateway_runtime.py: `await bus.drain()`
+        # finishes pending event dispatches and never reads `inbound`), so a
+        # restart before the recipient's next turn drops the message and this
+        # receipt is all that is left of it — and the receipt is pruned at 24h.
+        # "Queued" read as durable custody when it is RAM, so the bound is stated
+        # on the surface that a sender actually reads.
+        custody = (
+            " It is held in gateway memory until the recipient's next turn — a gateway "
+            "restart before then drops it, and this receipt is what is left of it "
+            "(kept for 24 hours)."
+        )
         if expect_reply:
             return (
                 f"Queued for {target.target_name} — message {target.message_id}. It is in that "
-                f"session's inbound queue; arrival has not been observed. A timeout notice arrives "
-                f"after {reply_timeout_seconds}s if no reply comes."
+                f"session's inbound queue; arrival has not been observed.{custody} A timeout notice "
+                f"arrives after {reply_timeout_seconds}s if no reply comes."
             )
         return (
             f"Queued for {target.target_name} — message {target.message_id}. It is in that "
-            f"session's inbound queue; arrival has not been observed."
+            f"session's inbound queue; arrival has not been observed.{custody}"
         )
 
     async def enqueue(

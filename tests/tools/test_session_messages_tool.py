@@ -448,6 +448,36 @@ async def test_a_send_reports_queued_and_never_claims_arrival(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_a_send_states_the_custody_bound_and_its_expiry(tmp_path: Path) -> None:
+    """#135: "queued" is RAM, not custody, and the receipt that survives has an expiry.
+
+    The inbound queue is an in-process asyncio.Queue (bus/queue.py:35) and the
+    shutdown path drains pending EVENT dispatches, never `inbound`; sessions are
+    flushed to disk, the queue is not. A restart before the recipient's next turn
+    drops the message.
+
+    Before this row the send surface stopped at "arrival has not been observed" —
+    true about arrival, silent about whether the message is anywhere that
+    survives — and a sender read it and stopped watching. The bound is now stated
+    where the sender reads it, and the expiry in that sentence is tied to the
+    constant, so changing one without the other reddens this row.
+    """
+    from nanobot.agent.tools import session_messages as module
+
+    sessions, bus, send, _status = _rig(tmp_path)
+    target = _handle(sessions, "telegram:target")
+
+    result = await _send(send, target)
+
+    assert "gateway memory" in result
+    assert "restart" in result
+    # the sentence and the constant must agree, or one of them is lying
+    assert f"kept for {module._RECEIPT_RETENTION_S // 3600} hours" in result
+    # and the message really is only in the queue
+    assert (await bus.consume_inbound()) is not None
+
+
+@pytest.mark.asyncio
 async def test_status_says_pending_with_its_age_before_the_target_has_it(tmp_path: Path) -> None:
     sessions, _bus, send, status = _rig(tmp_path)
     target = _handle(sessions, "telegram:target")
