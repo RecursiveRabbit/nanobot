@@ -284,7 +284,12 @@ class ReadFileTool(_FsTool):
     def description(self) -> str:
         return (
             "Read text, images, PDFs, and Office documents by path. "
-            "Text is line-numbered; use offset/limit or pages for targeted ranges."
+            "Text is line-numbered; use offset/limit or pages for targeted ranges. "
+            "Images are returned as native image content (JPEG, PNG, GIF, WEBP), "
+            "EXIF orientation applied, downscaled to a 1600 px long edge; the "
+            "largest readable file is 100 MiB. If the bytes cannot be delivered "
+            "the result says '[image not delivered: <path>]' rather than a path "
+            "that reads as though the picture arrived."
         )
 
     @property

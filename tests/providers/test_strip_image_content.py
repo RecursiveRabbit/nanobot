@@ -16,7 +16,7 @@ from nanobot.providers.base import LLMProvider
 class TestStripImageContent:
     """Tests for the non-mutating _strip_image_content method."""
 
-    def test_replaces_image_url_with_nondescriptive_placeholder(self):
+    def test_replaces_image_url_with_a_loud_placeholder_naming_the_path(self):
         messages = [
             {
                 "role": "user",
@@ -37,11 +37,9 @@ class TestStripImageContent:
         assert content[0] == {"type": "text", "text": "What is this?"}
         assert content[1]["type"] == "text"
         placeholder = content[1]["text"]
-        # Must NOT leak the file path
-        assert "/tmp/screenshot.png" not in placeholder
-        assert "screenshot" not in placeholder
-        # Must clearly indicate the image was not delivered
-        assert "not delivered" in placeholder.lower()
+        # The path IS the handle: hiding it was the old contract, and it left the
+        # operator with a failure they could not locate (tuto 2026-11-11).
+        assert placeholder == "[image not delivered: /tmp/screenshot.png]"
 
     def test_returns_none_when_no_images(self):
         messages = [
@@ -73,10 +71,10 @@ class TestStripImageContent:
         content = result[0]["content"]
         # text + 2 placeholders
         assert len(content) == 3
-        for block in content[1:]:
-            assert block["type"] == "text"
-            assert "/a.png" not in block["text"]
-            assert "/b.png" not in block["text"]
+        assert [b["text"] for b in content[1:]] == [
+            "[image not delivered: /a.png]",
+            "[image not delivered: /b.png]",
+        ]
 
     def test_handles_image_without_meta(self):
         messages = [
@@ -128,7 +126,7 @@ class TestStripImageContent:
 class TestStripImageContentInplace:
     """Tests for the mutating _strip_image_content_inplace method."""
 
-    def test_replaces_image_url_with_nondescriptive_placeholder(self):
+    def test_replaces_image_url_with_a_loud_placeholder_naming_the_path(self):
         messages = [
             {
                 "role": "user",
@@ -147,8 +145,9 @@ class TestStripImageContentInplace:
         content = messages[0]["content"]
         assert len(content) == 2
         placeholder = content[1]["text"]
-        assert "/tmp/photo.jpg" not in placeholder
-        assert "not delivered" in placeholder.lower()
+        # The path is the only handle the operator has; a placeholder that hides
+        # it turns a delivery failure into a mystery (tuto 2026-11-11).
+        assert placeholder == "[image not delivered: /tmp/photo.jpg]"
 
     def test_returns_false_when_no_images(self):
         messages = [
@@ -169,4 +168,4 @@ class TestStripImageContentInplace:
         LLMProvider._strip_image_content_inplace(messages)
         # The original list was mutated
         assert original_content[1]["type"] == "text"
-        assert "/img.png" not in original_content[1]["text"]
+        assert original_content[1]["text"] == "[image not delivered: /img.png]"

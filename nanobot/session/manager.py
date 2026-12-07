@@ -41,6 +41,7 @@ _CLI_APP_ATTACHMENT_DEFAULT = register_literal(
 )
 from nanobot.utils.helpers import (
     content_with_media_breadcrumbs,
+    content_with_media_blocks,
     ensure_dir,
     estimate_message_tokens,
     find_legal_message_start,
@@ -411,11 +412,21 @@ class Session:
             # image used to be. Without this, an image-only user turn
             # replays as an empty user message — the assistant's reply then
             # looks like it's responding to nothing.
-            content = content_with_media_breadcrumbs(
-                role,
-                content,
-                message.get("media"),
-            )
+            # Replay the bytes, not a breadcrumb that reads like they arrived:
+            # the persisted turn kept its media paths, so the model can be handed
+            # the frame again. A path whose file is gone says so in the loud
+            # sentence instead of looking delivered. When nothing can be
+            # delivered the breadcrumb is the honest fallback -- it is a
+            # reference, and the path it names is real.
+            replayed = content_with_media_blocks(role, content, message.get("media"))
+            if replayed is not content:
+                content = replayed
+            else:
+                content = content_with_media_breadcrumbs(
+                    role,
+                    content,
+                    message.get("media"),
+                )
             cli_apps = cast(object, message.get("cli_apps"))
             if (
                 include_runtime_context

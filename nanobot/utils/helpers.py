@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import re
@@ -331,16 +332,87 @@ def detect_image_mime(data: bytes) -> str | None:
     return None
 
 
+# The largest long edge handed to a model. A 4K phone frame is normal traffic
+# (tuto 2026-11-11: a workbench photo is 4096x3072), so the ceiling is a
+# boundary decision rather than an exotic edge. Above it the frame is
+# downscaled before base64, and the note travels with the block.
+IMAGE_MAX_LONG_EDGE = 1600
+
+
+def image_not_delivered_text(path: str) -> str:
+    """The loud sentence for an image whose bytes did not reach the model.
+
+    A path printed as if delivery succeeded is the harness lying to its own
+    agent; every failure path must use this string instead.
+    """
+    return f"[image not delivered: {path}]"
+
+
+def prepare_image_for_model(raw: bytes, mime: str) -> tuple[bytes, str, tuple[str, ...]]:
+    """Apply EXIF orientation and the size ceiling to image bytes.
+
+    Pillow is optional on purpose: channels must keep working without it. When
+    it is absent the bytes pass through untouched and the notes say so, because
+    an unapplied rotation is a fact the caller has to be able to report -- a
+    sideways bench frame must not be a silent incident.
+    """
+    notes: list[str] = []
+    try:
+        from PIL import Image, ImageOps  # noqa: PLC0415 - optional dependency
+    except ImportError:
+        notes.append("pillow unavailable: EXIF orientation not applied, no downscale ceiling")
+        return raw, mime, tuple(notes)
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            oriented = ImageOps.exif_transpose(image)
+            if oriented is None:  # pragma: no cover - Pillow returns an image
+                oriented = image
+            width, height = oriented.size
+            long_edge = max(width, height)
+            if long_edge > IMAGE_MAX_LONG_EDGE:
+                ratio = IMAGE_MAX_LONG_EDGE / float(long_edge)
+                size = (max(1, round(width * ratio)), max(1, round(height * ratio)))
+                oriented = oriented.resize(size, Image.LANCZOS)
+                notes.append(f"downscaled {width}x{height} -> {size[0]}x{size[1]}")
+            buf = io.BytesIO()
+            fmt = "PNG" if mime == "image/png" else "JPEG"
+            if fmt == "JPEG" and oriented.mode not in ("RGB", "L"):
+                oriented = oriented.convert("RGB")
+            oriented.save(buf, format=fmt, quality=88)
+            prepared = buf.getvalue()
+            # The declared type must describe the bytes we are about to emit.
+            # Re-encoding GIF/WEBP to JPEG while still announcing image/gif is
+            # a mime describing the wrong bytes -- the same lie this lane was
+            # built to stop, one layer down. (bomu, 2026-11-23.)
+            out_mime = "image/png" if fmt == "PNG" else "image/jpeg"
+            if out_mime != mime:
+                notes.append(f"re-encoded {mime} -> {out_mime}")
+            if prepared and prepared != raw:
+                return prepared, out_mime, tuple(notes)
+            return raw, mime, tuple(notes)
+    except Exception as exc:  # noqa: BLE001 - a broken frame must not break a turn
+        notes.append(f"image could not be prepared ({exc}); bytes passed through unmodified")
+        return raw, mime, tuple(notes)
+
+
 def build_image_content_blocks(
     raw: bytes, mime: str, path: str, label: str
 ) -> list[dict[str, Any]]:
     """Build native image blocks plus a short text label."""
-    b64 = base64.b64encode(raw).decode()
+    prepared, prepared_mime, notes = prepare_image_for_model(raw, mime)
+    b64 = base64.b64encode(prepared).decode()
+    meta: dict[str, Any] = {"path": path}
+    if notes:
+        meta["notes"] = list(notes)
+        # In-band, so the model knows the frame it is looking at was resized or
+        # that orientation could not be applied. A silent resize is a coordinate
+        # error waiting to happen on a workbench shot.
+        label = f"{label} [{'; '.join(notes)}]"
     return [
         {
             "type": "image_url",
-            "image_url": {"url": f"data:{mime};base64,{b64}"},
-            "_meta": {"path": path},
+            "image_url": {"url": f"data:{prepared_mime};base64,{b64}"},
+            "_meta": meta,
         },
         {"type": "text", "text": label},
     ]
@@ -447,6 +519,51 @@ def content_with_media_breadcrumbs(
     if not breadcrumbs:
         return content
     return f"{content}\n{breadcrumbs}" if content else breadcrumbs
+
+
+def content_with_media_blocks(
+    role: str | None,
+    content: Any,
+    media: Any,
+) -> Any:
+    """Rebuild native image blocks for replayed user media, or say what is lost.
+
+    The persisted turn keeps its ``media`` paths, so a replay can hand the model
+    the bytes again instead of a breadcrumb that reads like the image arrived.
+    Three outcomes, and each is legible:
+
+    * file present and readable -> ``image_url`` block(s) + the text
+    * file gone / unreadable    -> ``[image not delivered: <path>]``
+    * no image paths at all     -> the text, unchanged
+
+    Only a delivered image changes the return type; a turn with none stays a
+    plain string so every existing caller keeps its shape.
+    """
+    if role != "user" or not isinstance(media, list):
+        return content
+    text = content if isinstance(content, str) else ""
+    blocks: list[dict[str, Any]] = []
+    missing: list[str] = []
+    for raw_path in cast(list[object], media):
+        if not isinstance(raw_path, str) or not raw_path:
+            continue
+        path = Path(raw_path)
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            missing.append(image_not_delivered_text(str(raw_path)))
+            continue
+        mime = detect_image_mime(raw)
+        if mime is None:
+            missing.append(image_not_delivered_text(str(raw_path)))
+            continue
+        blocks.extend(build_image_content_blocks(raw, mime, str(path), f"(Image file: {raw_path})"))
+    if missing:
+        tail = "\n".join(missing)
+        text = f"{text}\n{tail}" if text else tail
+    if not blocks:
+        return text
+    return blocks + ([{"type": "text", "text": text}] if text else [])
 
 
 def truncate_text(text: str, max_chars: int) -> str:

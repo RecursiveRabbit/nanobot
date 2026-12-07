@@ -1231,10 +1231,7 @@ class LLMProvider(ABC):
                 for raw_block in cast(list[object], content):
                     block = cast(dict[str, Any], raw_block) if isinstance(raw_block, dict) else None
                     if block is not None and block.get("type") == "image_url":
-                        placeholder = (
-                            "[Image not delivered to model — "
-                            "do not describe or reference it]"
-                        )
+                        placeholder = LLMProvider._image_not_delivered_text(block)
                         new_content.append({"type": "text", "text": placeholder})
                         found = True
                     else:
@@ -1260,6 +1257,24 @@ class LLMProvider(ABC):
         return False
 
     @staticmethod
+    def _image_not_delivered_text(block: dict[str, Any]) -> str:
+        """The loud sentence for an image the provider refused to take.
+
+        It names the path when the block carries one, because the path is the
+        only handle the agent has: a bare "do not describe it" told the model
+        what not to do and told the operator nothing.
+        """
+        meta = block.get("_meta")
+        path = ""
+        if isinstance(meta, dict):
+            raw_path = cast(dict[str, Any], meta).get("path")
+            if isinstance(raw_path, str):
+                path = raw_path
+        if path:
+            return f"[image not delivered: {path}]"
+        return "[image not delivered: unknown path]"
+
+    @staticmethod
     def _strip_image_content_inplace(messages: list[dict[str, Any]]) -> bool:
         """Replace image_url blocks with text placeholder *in-place*.
 
@@ -1274,10 +1289,7 @@ class LLMProvider(ABC):
                 for i, raw_block in enumerate(cast(list[object], content)):
                     block = cast(dict[str, Any], raw_block) if isinstance(raw_block, dict) else None
                     if block is not None and block.get("type") == "image_url":
-                        placeholder = (
-                            "[Image not delivered to model — "
-                            "do not describe or reference it]"
-                        )
+                        placeholder = LLMProvider._image_not_delivered_text(block)
                         content[i] = {"type": "text", "text": placeholder}
                         found = True
         return found

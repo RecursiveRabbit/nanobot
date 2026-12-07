@@ -377,11 +377,36 @@ def test_window_cuts_mid_tool_group():
 # --- Image breadcrumbs: media kwarg is synthesized into content for replay ---
 
 
-def test_get_history_synthesizes_image_breadcrumb_from_media_kwarg():
-    """Persisted user turns carry image paths as a ``media`` kwarg; LLM
-    replay must still see an ``[image: path]`` breadcrumb so the assistant's
-    follow-up reply has a referent instead of trailing an empty user row."""
+def test_get_history_replays_attached_images_as_native_blocks(tmp_path):
+    """Persisted user turns carry image paths as a ``media`` kwarg. Replay hands
+    the model the *bytes* again, not a breadcrumb that reads like they arrived
+    (tuto 2026-11-11: a 4K JPEG attached to a turn arrived as text)."""
+    import io as _io
+
+    from PIL import Image
+
+    picture = tmp_path / "bench.jpg"
+    Image.new("RGB", (64, 48), (10, 120, 200)).save(picture, format="JPEG")
     session = Session(key="test:media")
+    session.messages.append(
+        {"role": "user", "content": "look", "media": [str(picture)]}
+    )
+    session.messages.append({"role": "assistant", "content": "nice"})
+
+    history = session.get_history(max_messages=500)
+
+    blocks = history[0]["content"]
+    assert isinstance(blocks, list)
+    assert blocks[0]["type"] == "image_url"
+    assert blocks[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    assert blocks[0]["_meta"]["path"] == str(picture)
+    assert blocks[-1] == {"type": "text", "text": "look"}
+    assert history[1] == {"role": "assistant", "content": "nice"}
+
+
+def test_get_history_says_not_delivered_when_the_media_file_is_gone():
+    """A persisted path whose bytes are gone must not replay as if delivered."""
+    session = Session(key="test:media-gone")
     session.messages.append(
         {"role": "user", "content": "look", "media": ["/m/a.png", "/m/b.png"]}
     )
@@ -390,22 +415,27 @@ def test_get_history_synthesizes_image_breadcrumb_from_media_kwarg():
     history = session.get_history(max_messages=500)
 
     assert history == [
-        {"role": "user", "content": "look\n[image: /m/a.png]\n[image: /m/b.png]"},
+        {
+            "role": "user",
+            "content": "look\n[image not delivered: /m/a.png]\n[image not delivered: /m/b.png]",
+        },
         {"role": "assistant", "content": "nice"},
     ]
 
 
-def test_get_history_synthesizes_breadcrumb_for_image_only_turn():
-    """Turns with no text but attached images must not replay as empty
-    strings — the LLM would otherwise see a bare user turn followed by an
-    unexplained assistant answer."""
+def test_get_history_says_not_delivered_for_an_image_only_turn_whose_file_is_gone():
+    """Turns with no text but attached images must not replay as empty strings,
+    and must not claim delivery either."""
     session = Session(key="test:image-only")
     session.messages.append({"role": "user", "content": "", "media": ["/m/pic.png"]})
     session.messages.append({"role": "assistant", "content": "I see a cat"})
 
     history = session.get_history(max_messages=500)
 
-    assert history[0] == {"role": "user", "content": "[image: /m/pic.png]"}
+    assert history[0] == {
+        "role": "user",
+        "content": "[image not delivered: /m/pic.png]",
+    }
 
 
 def test_get_history_synthesizes_cli_app_attachment_breadcrumb():
