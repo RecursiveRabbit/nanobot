@@ -523,7 +523,10 @@ async def test_send_session_message_enqueues_resident_originator() -> None:
         content="who is speaking?",
         expect_reply=False,
     )
-    assert target == "@bomu"
+    # `enqueue` has returned a SessionMessageReceipt, not the handle string,
+    # since the 11-15 receipt change (desk filing, defect 2). The claim here is
+    # that the send RESOLVED to this handle; assert that, not the type.
+    assert target.target_name == "bomu"
 
     msg = await bus.consume_inbound()
     assert msg.originator.kind == "resident"

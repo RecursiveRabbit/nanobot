@@ -186,7 +186,10 @@ async def test_send_to_activated_handle_passes(gate: ActivationStore) -> None:
         content="hello, activated agent",
         expect_reply=False,
     )
-    assert target == "@munu"
+    # `enqueue` has returned a SessionMessageReceipt, not the handle string,
+    # since the 11-15 receipt change (desk filing, defect 2). The claim under
+    # test is that the send RESOLVED to this handle; assert that, not the type.
+    assert target.target_name == "munu"
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +428,10 @@ async def test_accidental_session_adoption_unlocks_only_approved_surfaces(
         content="you are onboarded now",
         expect_reply=False,
     )
-    assert target == "@munu"
+    # `enqueue` has returned a SessionMessageReceipt, not the handle string,
+    # since the 11-15 receipt change (desk filing, defect 2). The claim under
+    # test is that the send RESOLVED to this handle; assert that, not the type.
+    assert target.target_name == "munu"
 
     # 3. Unapproved surfaces remain locked.
     decision = store.decide(handle="munu")
