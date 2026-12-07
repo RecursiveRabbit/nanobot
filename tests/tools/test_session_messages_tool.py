@@ -598,6 +598,43 @@ async def test_status_for_an_unknown_id_says_so_rather_than_guessing(tmp_path: P
     assert "aged out" in answer
 
 
+def test_the_suite_never_writes_the_live_receipt_store() -> None:
+    """#137: a test that sends must never touch the instance's own receipt file.
+
+    Before `tests/conftest.py` the rig resolved here, through
+    `get_config_path().parent`, so every run of this file appended to the LIVE
+    store — and because filing a receipt also prunes past the retention window,
+    a run under a mutated constant deleted real receipts. The guard is
+    two-sided: the resolved path must be outside the data dir, and the slot
+    must actually be installed rather than merely absent.
+    """
+    from nanobot.agent.tools import session_messages as module
+    from nanobot.config.paths import get_data_dir
+
+    live_dir = get_data_dir()
+    assert module._RECEIPTS_PATH_OVERRIDE is not None, "no isolation seam is installed"
+    resolved = module._receipts_path()
+    assert resolved != live_dir / "session-messages" / "receipts.json"
+    assert resolved.parent != live_dir
+    assert live_dir not in resolved.parents
+
+
+@pytest.mark.asyncio
+async def test_a_send_in_a_test_files_its_receipt_where_the_seam_points(tmp_path: Path) -> None:
+    """The behavioural half of #137: not just `the path differs`, but `the send follows it`."""
+    from nanobot.agent.tools import session_messages as module
+
+    sessions, _bus, send, _status = _rig(tmp_path)
+    target = _handle(sessions, "telegram:target")
+
+    result = await _send(send, target)
+
+    path = module._receipts_path()
+    assert path.exists()
+    data = json.loads(path.read_text())
+    assert _message_id(result) in data
+
+
 def test_the_receipt_is_a_file_not_a_memory(tmp_path: Path) -> None:
     """A receipt that dies with the process is not a receipt: the sender may ask
     from a different turn, hours later."""

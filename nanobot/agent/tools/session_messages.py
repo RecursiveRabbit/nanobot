@@ -77,8 +77,20 @@ MAX_REPLY_TIMEOUT_SECONDS = 60
 # which is the only artifact the sender cannot forge.
 _RECEIPT_RETENTION_S = 86_400
 
+# Test seam (#137). The suite used to write and PRUNE the live receipt file,
+# because `_receipts_path()` resolves through the instance data dir and nothing
+# in the test rig isolated it: one row moved the live file on every run, and a
+# run under a mutated retention constant deleted ~70 real receipts inside their
+# documented 24h life. `tests/conftest.py` points this at a throwaway file for
+# the whole suite. It is a module attribute rather than an environment variable
+# on purpose — a running process cannot set it by accident, which is the exact
+# failure being guarded.
+_RECEIPTS_PATH_OVERRIDE: Path | None = None
+
 
 def _receipts_path() -> Path:
+    if _RECEIPTS_PATH_OVERRIDE is not None:
+        return _RECEIPTS_PATH_OVERRIDE
     return get_runtime_subdir("session-messages") / "receipts.json"
 
 
