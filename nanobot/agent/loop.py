@@ -85,6 +85,7 @@ from nanobot.security.workspace_access import (
     reset_workspace_scope,
 )
 from nanobot.session import turn_continuation
+from nanobot.session import disable as session_disable
 from nanobot.session.automation_turns import automation_history_overrides
 from nanobot.session.history_visibility import HIDDEN_HISTORY_META
 from nanobot.session.keys import UNIFIED_SESSION_KEY, remember_last_channel
@@ -1634,6 +1635,8 @@ class AgentLoop:
 
                 raw = msg.content.strip()
                 effective_key = self._effective_session_key(msg)
+                if await self._refuse_disabled_session(msg, effective_key):
+                    continue
                 if await self._refuse_inert_autonomous_turn(msg, effective_key):
                     continue
                 if await agent_context.handle_runtime_control(self, msg, self.tools):
@@ -1738,6 +1741,38 @@ class AgentLoop:
         to safely offer the unfinished turn for explicit continuation later.
         """
         self._preserve_inflight_turns_on_shutdown = True
+
+    async def _refuse_disabled_session(self, msg: InboundMessage, session_key: str) -> bool:
+        """Refuse EVERY turn for a session an operator has disabled (#146).
+
+        The desk's requirement is durability, so the flag is state: `disabled` lives on the
+        session record, which the store persists and reloads, and this reads it from the
+        store at admission. That is why the refusal survives a restart — there is nothing
+        in memory for a restart to lose.
+
+        Checked HERE, before dispatch, because here is where every turn path converges: a
+        channel message, a cron turn, an automation turn and a local trigger all pass this
+        line. A check in the command router or in the channel would pass a stop-session
+        test and fail the one that matters — Lark answered a `wake-lark` trigger at
+        23:32:48 on 2026-12-07, nineteen minutes after a "quiesce" that only published
+        `/stop`. Stopped is not disabled, and that difference is the whole ticket.
+
+        The state is a marker file, not a field on the session record: the SessionManager
+        cache has no mtime validation, so a flag written into the session file by an
+        operator tool is invisible to a RUNNING gateway until that key is evicted. One
+        `exists()` per turn is both immediate and durable — see session/disable.py.
+        """
+        if not session_disable.is_disabled(session_key):
+            return False
+        flag = session_disable.read_flag(session_key) or {}
+        logger.info(
+            "Turn refused for DISABLED session {} (disabled {}{}{}) — nothing was run",
+            session_key,
+            flag.get("at") or "at an unrecorded time",
+            (" by @" + str(flag.get("by"))) if flag.get("by") else "",
+            (": " + str(flag.get("reason"))) if flag.get("reason") else "",
+        )
+        return True
 
     async def _refuse_inert_autonomous_turn(self, msg: InboundMessage, session_key: str) -> bool:
         """Drop scheduled/recurring work for non-activated sessions.

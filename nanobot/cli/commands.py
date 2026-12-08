@@ -510,6 +510,66 @@ def sessions_restore_workspace(
         raise typer.Exit(1)
 
 
+@sessions_app.command("disable")
+def sessions_disable(
+    key: str = typer.Argument(..., help="Session key, e.g. websocket:0c417c1f-…"),
+    by: str | None = typer.Option(None, "--by", help="Who is acting; recorded on the flag"),
+    reason: str | None = typer.Option(None, "--reason", help="Why; recorded on the flag"),
+) -> None:
+    """Refuse every turn for ONE session until `sessions enable` (#146).
+
+    This is the lever #144's quiesce did not have. `/stop` cancels the turn in flight;
+    this refuses the next one, on every path — a channel message, a cron turn, an
+    automation turn, a local trigger — because the check sits where all of them converge.
+
+    Nothing is deleted: the session record, its history and its workspace are untouched,
+    and `enable` removes the marker rather than reconstructing anything.
+    """
+    import json as _json
+
+    from nanobot.session import disable as session_disable
+
+    flag = session_disable.disable(key, by=by, reason=reason)
+    console.print(f"disabled {escape(key)}")
+    console.print(Text(f"  on disk: {_json.dumps(flag, sort_keys=True)}", style="dim"))
+    console.print(
+        "  every turn for this session is now refused at admission, on every path; "
+        "the record is untouched"
+    )
+
+
+@sessions_app.command("enable")
+def sessions_enable(
+    key: str = typer.Argument(..., help="Session key, e.g. websocket:0c417c1f-…"),
+) -> None:
+    """Allow turns again for one session, keeping its record exactly as it was."""
+    from nanobot.session import disable as session_disable
+
+    had = session_disable.enable(key)
+    if had:
+        console.print(f"enabled {escape(key)} — the record was never touched")
+    else:
+        console.print(f"{escape(key)} was not disabled; nothing to do")
+
+
+@sessions_app.command("disabled")
+def sessions_disabled() -> None:
+    """List every session currently refused at admission."""
+    from nanobot.session import disable as session_disable
+
+    keys = session_disable.disabled_keys()
+    if not keys:
+        console.print("no session is disabled")
+        return
+    for k in keys:
+        flag = session_disable.read_flag(k) or {}
+        console.print(
+            f"{escape(k)}  disabled {escape(str(flag.get('at') or '?'))}"
+            + (f" by @{escape(str(flag['by']))}" if flag.get("by") else "")
+            + (f" — {escape(str(flag['reason']))}" if flag.get("reason") else "")
+        )
+
+
 # ============================================================================
 # Channel Commands
 # ============================================================================
