@@ -1372,15 +1372,37 @@ class GatewayHTTPHandler:
         return None
 
     async def _handle_stop_session(self, request: WsRequest) -> Response:
-        """Publish /stop for any channel session (localhost operator tooling).
+        """Publish /stop for one channel session — an operator control, never a URL (#148).
 
-        Local addition (glassbox): mirrors the bootstrap auth model — bearer
-        token-issue secret — and routes through the standard command router,
-        so the cancellation and its confirmation behave exactly like a
-        channel-native /stop.
+        Local addition (glassbox): mirrors the bootstrap auth model — bearer token-issue
+        secret — and routes through the standard command router, so the cancellation and
+        its confirmation behave exactly like a channel-native /stop.
+
+        FAIL CLOSED. The guard used to be `if secret and not matches(...)`, so a config with
+        neither `token_issue_secret` nor `token` set made the ONLY check a no-op: any GET on
+        this route cancelled a resident's turn with no credential (measured 2026-12-07, and
+        any of the mesh-sealed hosts could do it). A control that stops residents must
+        refuse when it cannot authenticate, not allow.
+
+        WHY THIS IS STILL A GET (#148). The ticket asks for POST-only with a 405 for GET,
+        and that cannot be built on this listener: the WebUI is served by
+        `websockets.asyncio.server.serve`, whose HTTP path answers GET and aborts anything
+        else — measured on this box as three POSTs (empty body, JSON body, chunked) all
+        returning an empty reply with no status at all. A `405 for GET` would therefore
+        remove the only invocation that can reach the handler, without adding a POST that
+        can. What the attack in the ticket actually needs — a prefetcher, a scanner, a
+        browser address bar, a copied URL — cannot carry an `Authorization` header, so the
+        bearer is the defence that fits this surface. Moving the route onto a real HTTP
+        server is the change that would make POST-only possible; it is not this patch.
         """
         secret = self.config.token_issue_secret.strip() or self.config.token.strip()
-        if secret and not _issue_route_secret_matches(request.headers, secret):
+        if not secret:
+            return _http_error(
+                503,
+                "stop-session has no control secret configured and will not act without "
+                "one. Set channels.websocket.token_issue_secret (or token) to enable it.",
+            )
+        if not _issue_route_secret_matches(request.headers, secret):
             return _http_error(401, "Unauthorized")
         query = _parse_query(request.path)
         channel = (_query_first(query, "channel") or "").strip()
