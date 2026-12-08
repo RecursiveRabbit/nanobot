@@ -51,26 +51,54 @@ async def run_local_trigger_queue(
             "Trigger: recovered {} interrupted delivery file(s) from processing",
             recovered,
         )
+
+    # One task per delivery, chained by session (#163, 2026-12-08). Until now the
+    # loop awaited each delivery inline, so a 68-second entry render or a long
+    # fold/day turn held every other resident's wake behind it — measured waits of
+    # 15-20 minutes. Different sessions no longer wait for each other. The SAME
+    # session still does: a delivery awaits its session's previous task before it
+    # runs, so a session's turns stay serial and in claim order, and
+    # after_delivery_ok (the fold -> day -> tidy chain) runs inside that chain.
+    session_tail: dict[str, asyncio.Task] = {}
+    inflight: dict[str, asyncio.Task] = {}
+
+    async def _sleep_or_drain() -> None:
+        """The loop's only await outside the per-delivery tasks, and so the only
+        place cancellation lands. Drain first: a cancelled delivery takes its own
+        interrupted/retry path rather than vanishing with a claimed page."""
+        try:
+            await asyncio.sleep(poll_interval_s)
+        except asyncio.CancelledError:
+            for task in list(inflight.values()):
+                task.cancel()
+            if inflight:
+                await asyncio.gather(*inflight.values(), return_exceptions=True)
+            raise
+
     while True:
         deliveries = store.claim_deliveries(limit=batch_size)
         if not deliveries:
-            # Nothing to claim and nothing in flight: the runner is between
-            # batches, so anything still sitting in processing/ has nobody
-            # delivering it. Requeue the unfinished ones — recovering only at
-            # start means a page abandoned by a failed turn is otherwise
-            # invisible until the process restarts.
-            stranded = store.requeue_stranded_deliveries()
-            if stranded:
-                logger.warning(
-                    "Trigger: requeued {} stranded delivery file(s) from processing",
-                    stranded,
-                )
-            await asyncio.sleep(poll_interval_s)
+            # Nothing to claim, but with concurrency that no longer means nothing
+            # is running: a 68-second render or a long fold can still be in flight.
+            # The stranded sweep may only run when NO task is in flight, because
+            # requeue_stranded_deliveries treats a 'processing' record as
+            # abandoned — it would requeue a page out from under its own turn.
+            if not inflight:
+                stranded = store.requeue_stranded_deliveries(exclude=set(inflight))
+                if stranded:
+                    logger.warning(
+                        "Trigger: requeued {} stranded delivery file(s) from processing",
+                        stranded,
+                    )
+            await _sleep_or_drain()
             continue
 
         for delivery in deliveries:
-            try:
-                await _deliver_delivery(
+            key = _delivery_session_key(store, delivery)
+            prior = session_tail.get(key)
+            task = asyncio.create_task(
+                _run_after(
+                    prior,
                     store,
                     delivery,
                     submit_turn=submit_turn,
@@ -78,78 +106,157 @@ async def run_local_trigger_queue(
                     after_delivery_ok=after_delivery_ok,
                     is_delivery_stale=is_delivery_stale,
                 )
-                store.complete_delivery(delivery)
-            except asyncio.CancelledError as exc:
-                store.retry_delivery(delivery, str(exc) or exc.__class__.__name__)
-                _write_delivery_run_record(
-                    store,
-                    delivery,
-                    status="interrupted",
-                    error=str(exc) or exc.__class__.__name__,
-                )
-                raise
-            except _TerminalDeliveryError as exc:
-                store.record_delivery(
-                    delivery.trigger_id,
-                    status="error",
-                    error=str(exc),
-                    run_at_ms=delivery.created_at_ms,
-                )
-                _write_delivery_run_record(
-                    store,
-                    delivery,
-                    status="error",
-                    error=str(exc),
-                )
-                store.complete_delivery(delivery)
-                logger.warning(
-                    "Trigger: dropped delivery {} for {}: {}",
-                    delivery.id,
-                    delivery.trigger_id,
-                    exc,
-                )
-            except AutomationTurnError as exc:
-                error = str(exc) or exc.__class__.__name__
-                store.record_delivery(
-                    delivery.trigger_id,
-                    status="error",
-                    error=error,
-                    run_at_ms=delivery.created_at_ms,
-                )
-                _write_delivery_run_record(
-                    store,
-                    delivery,
-                    status="error",
-                    error=error,
-                )
-                store.complete_delivery(delivery)
-                logger.warning(
-                    "Trigger: delivery {} for {} reached the agent but failed: {}",
-                    delivery.id,
-                    delivery.trigger_id,
-                    error,
-                )
-            except Exception as exc:
-                error = str(exc) or exc.__class__.__name__
-                retried = store.retry_delivery(delivery, error)
-                _write_delivery_run_record(
-                    store,
-                    delivery,
-                    status="retrying" if retried else "error",
-                    error=error,
-                )
-                store.record_delivery(
-                    delivery.trigger_id,
-                    status="error",
-                    error=error,
-                    run_at_ms=delivery.created_at_ms,
-                )
-                logger.exception(
-                    "Trigger: failed delivery {} for {}{}",
-                    delivery.id,
-                    delivery.trigger_id,
-                    "; queued retry" if retried else "; moved to failed queue",
-                )
+            )
+            session_tail[key] = task
+            inflight[delivery.id] = task
+
+            def _forget(t: asyncio.Task, _id: str = delivery.id, _key: str = key) -> None:
+                inflight.pop(_id, None)
+                if session_tail.get(_key) is t:
+                    session_tail.pop(_key, None)
+
+            task.add_done_callback(_forget)
+
+        # Yield. The claim path is synchronous, so without an await here the
+        # tasks above would never start and the loop would spin on file reads.
+        await _sleep_or_drain()
+
+
+def _delivery_session_key(store: LocalTriggerStore, delivery: TriggerDelivery) -> str:
+    """The key that serializes deliveries. Its own session, or its own id.
+
+    A delivery whose trigger cannot be read still runs (and fails as terminal
+    inside _run_delivery_now); giving it its own chain means a broken page can
+    never block a real session's queue.
+    """
+    try:
+        trigger = store.get(delivery.trigger_id)
+        key = getattr(trigger, "session_key", "") if trigger is not None else ""
+        if key:
+            return str(key)
+    except Exception:
+        pass
+    return f"delivery:{delivery.id}"
+
+
+async def _run_after(
+    prior: asyncio.Task | None,
+    store: LocalTriggerStore,
+    delivery: TriggerDelivery,
+    **kwargs: Any,
+) -> None:
+    """Wait for this session's previous delivery, then run this one.
+
+    The chain is what keeps a session serial and ordered: tasks are created in
+    claim order, and each waits for its session's tail. A prior failure is not
+    re-raised here — it recorded itself, and one bad delivery must not cancel the
+    next one for the same session.
+    """
+    if prior is not None:
+        try:
+            await prior
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+    await _run_delivery_now(store, delivery, **kwargs)
+
+
+async def _run_delivery_now(
+    store: LocalTriggerStore,
+    delivery: TriggerDelivery,
+    *,
+    submit_turn: Callable[[InboundMessage], Awaitable[OutboundMessage | None]],
+    is_channel_enabled: Callable[[str], bool],
+    after_delivery_ok: Callable[[LocalTriggerStore, LocalTrigger, TriggerDelivery, str, Callable], Any] | None = None,
+    is_delivery_stale: Callable[[LocalTrigger, TriggerDelivery], bool] | None = None,
+) -> None:
+    """One delivery's whole life, moved out of the loop unchanged.
+
+    Extracted so the claim loop can hand it to a task instead of awaiting it.
+    Every branch below still records what happened; nothing decides differently.
+    """
+    try:
+        await _deliver_delivery(
+            store,
+            delivery,
+            submit_turn=submit_turn,
+            is_channel_enabled=is_channel_enabled,
+            after_delivery_ok=after_delivery_ok,
+            is_delivery_stale=is_delivery_stale,
+        )
+        store.complete_delivery(delivery)
+    except asyncio.CancelledError as exc:
+        store.retry_delivery(delivery, str(exc) or exc.__class__.__name__)
+        _write_delivery_run_record(
+            store,
+            delivery,
+            status="interrupted",
+            error=str(exc) or exc.__class__.__name__,
+        )
+        raise
+    except _TerminalDeliveryError as exc:
+        store.record_delivery(
+            delivery.trigger_id,
+            status="error",
+            error=str(exc),
+            run_at_ms=delivery.created_at_ms,
+        )
+        _write_delivery_run_record(
+            store,
+            delivery,
+            status="error",
+            error=str(exc),
+        )
+        store.complete_delivery(delivery)
+        logger.warning(
+            "Trigger: dropped delivery {} for {}: {}",
+            delivery.id,
+            delivery.trigger_id,
+            exc,
+        )
+    except AutomationTurnError as exc:
+        error = str(exc) or exc.__class__.__name__
+        store.record_delivery(
+            delivery.trigger_id,
+            status="error",
+            error=error,
+            run_at_ms=delivery.created_at_ms,
+        )
+        _write_delivery_run_record(
+            store,
+            delivery,
+            status="error",
+            error=error,
+        )
+        store.complete_delivery(delivery)
+        logger.warning(
+            "Trigger: delivery {} for {} reached the agent but failed: {}",
+            delivery.id,
+            delivery.trigger_id,
+            error,
+        )
+    except Exception as exc:
+        error = str(exc) or exc.__class__.__name__
+        retried = store.retry_delivery(delivery, error)
+        _write_delivery_run_record(
+            store,
+            delivery,
+            status="retrying" if retried else "error",
+            error=error,
+        )
+        store.record_delivery(
+            delivery.trigger_id,
+            status="error",
+            error=error,
+            run_at_ms=delivery.created_at_ms,
+        )
+        logger.exception(
+            "Trigger: failed delivery {} for {}{}",
+            delivery.id,
+            delivery.trigger_id,
+            "; queued retry" if retried else "; moved to failed queue",
+        )
 
 
 class _TerminalDeliveryError(RuntimeError):

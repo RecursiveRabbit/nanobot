@@ -937,3 +937,104 @@ def test_startup_recovery_leaves_a_finished_page_alone(tmp_path: Path) -> None:
     restarted = LocalTriggerStore(tmp_path)
     assert restarted.recover_processing_deliveries() == 0
     assert [p.name for p in restarted.processing_dir.glob("*.json")] == [finished.path.name]
+
+
+@pytest.mark.asyncio
+async def test_a_long_turn_in_one_session_does_not_block_another(tmp_path: Path) -> None:
+    """#163 acceptance 1: a long turn in A must not hold B, and an arrival that
+    lands *during* A's turn must still be claimed and run."""
+    store = LocalTriggerStore(tmp_path)
+    slow = store.create(name="slow", channel="websocket", chat_id="a", session_key="websocket:a")
+    fast = store.create(name="fast", channel="websocket", chat_id="b", session_key="websocket:b")
+    store.enqueue(slow.id, "slow")
+    store.enqueue(fast.id, "fast")
+
+    loop = asyncio.get_running_loop()
+    marks: dict[str, float] = {}
+
+    async def _submit_turn(msg: InboundMessage):
+        marks[f"{msg.content}:start"] = loop.time()
+        if msg.content == "slow":
+            await asyncio.sleep(0.5)
+        marks[f"{msg.content}:end"] = loop.time()
+        return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id, content="ok")
+
+    task = asyncio.create_task(
+        run_local_trigger_queue(
+            store=store,
+            submit_turn=_submit_turn,
+            is_channel_enabled=_channel_is_enabled,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        for _ in range(400):
+            if "fast:end" in marks:
+                break
+            await asyncio.sleep(0.01)
+        assert "fast:end" in marks, "the fast session never ran"
+        assert "slow:end" not in marks, "the fast session waited behind the slow one"
+
+        late = store.create(name="late", channel="websocket", chat_id="c", session_key="websocket:c")
+        store.enqueue(late.id, "late")
+        for _ in range(400):
+            if "late:end" in marks:
+                break
+            await asyncio.sleep(0.01)
+        assert "late:end" in marks, "a delivery enqueued during a running turn was never claimed"
+        assert "slow:end" not in marks, "the late arrival also waited for the slow turn"
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    # The ordering assertions are the ones inside the try: by the time the fast
+    # and late deliveries finished, the slow turn had still not closed. Nothing is
+    # asserted after the cancel, because cancelling the runner is what ends the
+    # slow turn — an assertion here would be reading the teardown, not the run.
+
+
+@pytest.mark.asyncio
+async def test_two_deliveries_for_one_session_never_overlap_and_keep_order(tmp_path: Path) -> None:
+    """#163 acceptance 2: same session stays serial and ordered, and its
+    after-delivery chain runs inside that serialization."""
+    store = LocalTriggerStore(tmp_path)
+    trig = store.create(name="one session", channel="websocket", chat_id="s", session_key="websocket:s")
+    store.enqueue(trig.id, "first")
+    store.enqueue(trig.id, "second")
+
+    loop = asyncio.get_running_loop()
+    order: list[str] = []
+    spans: dict[str, tuple[float, float]] = {}
+
+    async def _submit_turn(msg: InboundMessage):
+        started = loop.time()
+        order.append(msg.content)
+        await asyncio.sleep(0.15)
+        spans[msg.content] = (started, loop.time())
+        return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id, content="ok")
+
+    async def _after(_store, _trigger, _delivery, _response, _submit):
+        order.append("after")
+
+    task = asyncio.create_task(
+        run_local_trigger_queue(
+            store=store,
+            submit_turn=_submit_turn,
+            is_channel_enabled=_channel_is_enabled,
+            after_delivery_ok=_after,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        for _ in range(400):
+            if len(spans) == 2:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    assert order == ["first", "after", "second", "after"], order
+    assert spans["second"][0] >= spans["first"][1], "two deliveries for one session overlapped"

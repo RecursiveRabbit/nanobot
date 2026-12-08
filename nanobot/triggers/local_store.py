@@ -261,7 +261,7 @@ class LocalTriggerStore:
                 return value if isinstance(value, str) else None
         return None
 
-    def requeue_stranded_deliveries(self) -> int:
+    def requeue_stranded_deliveries(self, *, exclude: set[str] | None = None) -> int:
         """Requeue processing pages whose run record shows no finished delivery.
 
         The runner calls this between batches, when nothing is in flight. A page
@@ -276,6 +276,12 @@ class LocalTriggerStore:
         already ran, and delivering it again would run it twice. A double fold is
         destructive in a way a late page is not, so those pages are a human's to
         clear and bin/trigger-claims.py names them LEAK.
+
+        ``exclude`` names deliveries that are IN FLIGHT right now. The runner calls
+        this only when no task is running, but a page can sit in processing/ with no
+        run record yet — claimed, task not started, record not written — and this
+        sweep reads that as abandoned. With concurrency (#163) the window is wide
+        enough to matter, so the caller passes the ids it holds.
         """
         self._ensure_dirs()
         requeued = 0
@@ -292,6 +298,9 @@ class LocalTriggerStore:
                     self._move_bad_delivery_unlocked(path)
                     continue
                 status = self._run_record_status(delivery)
+                if exclude and delivery.id in exclude:
+                    # Claimed, or running, under a task this runner still owns.
+                    continue
                 if status in ("ok", "error"):
                     if delivery.id not in self._warned_stranded:
                         self._warned_stranded.add(delivery.id)
