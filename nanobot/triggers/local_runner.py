@@ -187,6 +187,20 @@ async def _run_delivery_now(
         )
         store.complete_delivery(delivery)
     except asyncio.CancelledError as exc:
+        # A delivery whose TURN already finished but whose after-delivery chain
+        # (fold -> day -> tidy) was still running must NOT be re-queued: the
+        # page's work is done, and re-delivering it re-runs a finished turn.
+        # Measured 2026-12-10 05:47: a fold page whose turn closed at 05:03 was
+        # retried at shutdown because its day chain outlived it, and the resident
+        # folded a second time. A double fold is destructive; a late page is not.
+        if store.run_record_status(delivery) in ("ok", "error"):
+            logger.warning(
+                "Trigger: delivery {} was cancelled AFTER its turn finished; completing "
+                "it rather than re-queuing (after-delivery chain cut)",
+                delivery.id,
+            )
+            store.complete_delivery(delivery)
+            raise
         store.retry_delivery(delivery, str(exc) or exc.__class__.__name__)
         _write_delivery_run_record(
             store,

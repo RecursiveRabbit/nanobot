@@ -129,13 +129,40 @@ def _fold_page_is_stale(session_manager: Any, trigger: Any, delivery: Any) -> bo
     if not session_key:
         return False
     try:
-        metadata = session_manager.read_session_metadata(session_key) or {}
+        payload = session_manager.read_session_metadata(session_key)
     except Exception:
         logger.exception("Fold-page staleness check failed for {}", session_key)
         return False
+    metadata = _session_metadata_dict(payload, session_key)
     goodnight_ms = _goodnight_epoch_ms(metadata.get("_last_goodnight"))
     created_ms = int(getattr(delivery, "created_at_ms", 0) or 0)
     return bool(goodnight_ms and created_ms and goodnight_ms > created_ms)
+
+
+def _session_metadata_dict(payload: Any, session_key: str) -> dict:
+    """The session's own metadata out of the store payload.
+
+    ``read_session_metadata`` returns ``{"key", "created_at", "updated_at",
+    "metadata": {...}}`` — the session's metadata is one level DOWN. Reading the
+    top level finds nothing, which returns False, which looks exactly like "not
+    stale". That is how this guard was inert from 2026-12-05 to 2026-12-10, and
+    why a fold page whose turn had already closed was re-delivered at the 05:47
+    restart and noya folded twice (2026-12-10, #163 rejection). The same mistake
+    is written down at agent/deal.py:84 after it swallowed every fold on
+    2026-10-14; a wrong read is silent, so it has to be said out loud here.
+    """
+    if not isinstance(payload, dict):
+        return {}
+    metadata = payload.get("metadata")
+    if isinstance(metadata, dict):
+        return metadata
+    logger.warning(
+        "Fold-page staleness: session {} payload has no 'metadata' dict (keys={}) "
+        "— treating it as unreadable, so no page is skipped on this read",
+        session_key,
+        sorted(payload),
+    )
+    return {}
 
 
 def _signal_name(signum: int) -> str:

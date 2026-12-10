@@ -254,6 +254,10 @@ class LocalTriggerStore:
                     recovered += 1
         return recovered
 
+    def run_record_status(self, delivery: TriggerDelivery) -> str | None:
+        """The delivery's run-record status, or None when there is no record."""
+        return self._run_record_status(delivery)
+
     def _run_record_status(self, delivery: TriggerDelivery) -> str | None:
         """Read the delivery's run-record status, or None when there is no record."""
         record_path = self.runs_dir / f"{delivery.id}.json"

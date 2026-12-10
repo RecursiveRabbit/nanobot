@@ -1103,3 +1103,60 @@ async def test_two_deliveries_for_one_session_never_overlap_and_keep_order(tmp_p
 
     assert order == ["first", "after", "second", "after"], order
     assert spans["second"][0] >= spans["first"][1], "two deliveries for one session overlapped"
+
+
+# --- a task that outlives its turn (#163 rejection, 2026-12-10) ---------------
+#
+# A fold page's turn closes, then the after-delivery chain (fold -> day -> tidy)
+# keeps the task alive behind it. At the 05:47 restart the shutdown cancelled
+# exactly that task, the page was re-queued, and noya folded a second time at
+# 05:48:56. The turn had already run: the page must complete, not be retried.
+
+@pytest.mark.asyncio
+async def test_a_delivery_cancelled_after_its_turn_finished_is_not_re_queued(
+    tmp_path: Path,
+) -> None:
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="fold",
+        channel="websocket",
+        chat_id="chat-1",
+        session_key="websocket:chat-1",
+        sender_id="daily-compaction",
+    )
+    delivery = store.enqueue(trigger.id, "It's time for the fold.")
+
+    hang = asyncio.Event()
+
+    async def submit_turn(msg: InboundMessage) -> OutboundMessage:
+        return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id, content="Folded.")
+
+    async def after_delivery_ok(*_args, **_kwargs) -> None:
+        await hang.wait()  # the day chain, still running when the gateway stops
+
+    task = asyncio.create_task(
+        run_local_trigger_queue(
+            store=store,
+            submit_turn=submit_turn,
+            is_channel_enabled=_channel_is_enabled,
+            after_delivery_ok=after_delivery_ok,
+            poll_interval_s=0.01,
+        )
+    )
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    try:
+        while loop.time() < deadline:
+            if _read_run_record(store, delivery.id).get("status") == "ok":
+                break
+            await asyncio.sleep(0.01)
+        assert _read_run_record(store, delivery.id)["status"] == "ok"
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    record = _read_run_record(store, delivery.id)
+    assert record["status"] == "ok"        # the turn's outcome is not overwritten
+    assert record["attempts"] == 0         # the page was NOT re-queued
+    assert store.claim_deliveries() == []  # nothing left to run
