@@ -71,6 +71,63 @@ WELCOME_FILE = "bin/deal-welcome.md"
 CLOSE_FILE = "bin/deal-close.md"
 COMPACT_COMMAND = "/compact"
 
+# The chain's stage, kept in the session's own metadata (#1030, 2026-12-10).
+# Until now the stage lived only in this coroutine's position: a restart during
+# the day lost it, the day stayed open, no tidy ever ran, and nothing recorded
+# that the chain had been cut. The record is one key with a small dict:
+#   {"stage": "day-open"|"tidy-complete"|"closing"|..., "opens_ms": [...], ...}
+# `opens_ms` is a list because a duplicate fold can open a second day in one
+# morning (2026-12-10) and the desk's ruling is that both records survive, the
+# later marked superseded, and only one close runs.
+DEAL_STAGE_KEY = "_deal_stage"
+STAGE_DAY_OPEN = "day-open"
+STAGE_TIDY_COMPLETE = "tidy-complete"
+STAGE_CLOSING = "closing"
+STAGE_INTERRUPTED_UNKNOWN = "interrupted-unknown"
+STAGE_BEFORE_DAY = "before-day"
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _iso_to_ms(value: Any) -> int:
+    """An ISO stamp to epoch ms, or 0. Naive stamps are read as local time."""
+    if not isinstance(value, str) or not value:
+        return 0
+    from datetime import datetime
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return 0
+    if parsed.tzinfo is None:
+        from datetime import timezone
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp() * 1000)
+
+
+def _session_metadata(session_manager: Any, key: str) -> dict[str, Any]:
+    """The session's own metadata from the store payload (one level down)."""
+    try:
+        payload = session_manager.read_session_metadata(key) or {}
+    except Exception:
+        return {}
+    meta = payload.get("metadata") if isinstance(payload, dict) else None
+    return meta if isinstance(meta, dict) else {}
+
+
+def read_deal_stage(session_manager: Any, key: str) -> dict[str, Any]:
+    stage = _session_metadata(session_manager, key).get(DEAL_STAGE_KEY)
+    return stage if isinstance(stage, dict) else {}
+
+
+def _write_deal_stage(session_manager: Any, key: str, stage: dict[str, Any]) -> bool:
+    try:
+        return bool(session_manager.update_session_metadata(key, {DEAL_STAGE_KEY: stage}))
+    except Exception:
+        logger.exception("Deal: could not record stage {} for {}", stage.get("stage"), key)
+        return False
+
 
 def _read_text(workspace: Path, rel: str) -> str | None:
     try:
@@ -147,7 +204,7 @@ async def chain_after_delivery(
         await _open_the_day(
             submit_turn=submit_turn, workspace=workspace,
             handle=handle, work_key=key, fold_delivery=delivery,
-            fold_chat_id=trigger.chat_id,
+            fold_chat_id=trigger.chat_id, session_manager=session_manager,
         )
     except Exception:
         logger.exception("Deal chain failed after delivery {}", delivery.id)
@@ -155,7 +212,8 @@ async def chain_after_delivery(
 
 async def _open_the_day(*, submit_turn: Any, workspace: Path,
                         handle: str, work_key: str,
-                        fold_delivery: Any, fold_chat_id: str) -> None:
+                        fold_delivery: Any, fold_chat_id: str,
+                        session_manager: Any) -> None:
     """Stage 2: the welcome, delivered to the same session. The world is
     theirs until EOS. The runner awaits this call, so the next agent's
     fold waits for the day to end — compact-deal, compact-deal, down the
@@ -207,18 +265,43 @@ async def _open_the_day(*, submit_turn: Any, workspace: Path,
         session_key_override=work_key,
     )
     logger.info("Deal: {}'s day is open ({})", handle, work_key)
+    # The stage is written BEFORE the day is submitted, so a restart during the
+    # day leaves a record that the day was opened (#1030). `opens_ms` keeps every
+    # open since the last tidy so a duplicate fold's second day is visible.
+    previous = read_deal_stage(session_manager, work_key)
+    opens = [int(v) for v in (previous.get("opens_ms") or []) if isinstance(v, int)]
+    opened_at_ms = _now_ms()
+    opens.append(opened_at_ms)
+    _write_deal_stage(session_manager, work_key, {
+        "stage": STAGE_DAY_OPEN,
+        "day_submitted": False,
+        "opens_ms": opens,
+        "handle": handle,
+        "chat_id": fold_chat_id,
+        "fold_delivery_id": str(getattr(fold_delivery, "id", "")),
+    })
     response = await submit_turn(msg)
     logger.info("Deal: {}'s day closed ({})", handle, work_key)
+    _write_deal_stage(session_manager, work_key, {
+        "stage": STAGE_DAY_OPEN,
+        "day_submitted": True,
+        "opens_ms": opens,
+        "handle": handle,
+        "chat_id": fold_chat_id,
+        "fold_delivery_id": str(getattr(fold_delivery, "id", "")),
+    })
     await _close_the_day(
         submit_turn=submit_turn, workspace=workspace,
         handle=handle, work_key=work_key,
         fold_delivery=fold_delivery, fold_chat_id=fold_chat_id,
+        session_manager=session_manager,
     )
 
 
 async def _close_the_day(*, submit_turn: Any, workspace: Path,
                          handle: str, work_key: str,
-                         fold_delivery: Any, fold_chat_id: str) -> None:
+                         fold_delivery: Any, fold_chat_id: str,
+                         session_manager: Any, label: str | None = None) -> None:
     """Stage 3 (Evans 2026-11-22): the third message. The Deal Day is
     over; the work day begins — tidy up, read your notes, get ready.
 
@@ -233,6 +316,8 @@ async def _close_the_day(*, submit_turn: Any, workspace: Path,
         logger.warning("Deal: no close text at {} — {}'s day ends unmarked",
                        CLOSE_FILE, handle)
         return
+    if label:
+        close = f"{label}\n\n{close}"
     metadata: dict[str, Any] = {
         LOCAL_TRIGGER_META: {
             "trigger_id": f"deal-close-{handle}",
@@ -259,3 +344,134 @@ async def _close_the_day(*, submit_turn: Any, workspace: Path,
     logger.info("Deal: {}'s work day begins ({})", handle, work_key)
     await submit_turn(msg)
     logger.info("Deal: {} is ready ({})", handle, work_key)
+    _write_deal_stage(session_manager, work_key, {
+        "stage": STAGE_TIDY_COMPLETE,
+        "day_submitted": True,
+        "opens_ms": [int(v) for v in (read_deal_stage(session_manager, work_key).get("opens_ms") or []) if isinstance(v, int)],
+        "handle": handle,
+        "chat_id": fold_chat_id,
+        "fold_delivery_id": str(getattr(fold_delivery, "id", "")),
+        "completed_at_ms": _now_ms(),
+    })
+
+
+async def recover_interrupted_days(
+    *,
+    session_manager: Any,
+    workspace: Path,
+    submit_turn: Any,
+    keys: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Resume days whose chain a restart cut (#1030; desk ruling 2026-12-10).
+
+    The desk's rules, kept literally:
+
+    - resume into the REAL close when the open-day stage is unambiguous; never a
+      marker-only close, never a second day, never another fold;
+    - if the stage is ambiguous or the session was cleared, synthesize nothing:
+      record ``day interrupted; stage unknown`` and name it for the desk;
+    - duplicates: keep both day records, mark the later superseded, and permit
+      exactly one close of the surviving current day.
+
+    Returns one outcome dict per session it looked at, so the caller can log or
+    page without re-deriving anything.
+    """
+    close_text = _read_text(workspace, CLOSE_FILE)
+    outcomes: list[dict[str, Any]] = []
+    candidates = keys if keys is not None else [
+        row.get("key") for row in (session_manager.list_sessions() or [])
+        if isinstance(row, dict) and row.get("key")
+    ]
+    for key in candidates:
+        if not isinstance(key, str) or not key:
+            continue
+        stage = read_deal_stage(session_manager, key)
+        state = stage.get("stage")
+        if state not in (STAGE_DAY_OPEN, STAGE_CLOSING):
+            continue
+        handle = stage.get("handle") or _label_for(session_manager, key)
+        opens = [int(v) for v in (stage.get("opens_ms") or []) if isinstance(v, int)]
+        base = {
+            "key": key,
+            "handle": handle,
+            "stage": state,
+            "opens": len(opens),
+            "superseded_opens_ms": opens[1:] if len(opens) > 1 else [],
+        }
+
+        def _record_unknown(reason: str) -> None:
+            _write_deal_stage(session_manager, key, {
+                **stage,
+                "stage": STAGE_INTERRUPTED_UNKNOWN,
+                "unknown_reason": reason,
+                "checked_at_ms": _now_ms(),
+            })
+            logger.warning(
+                "Deal: {} — day interrupted; stage unknown ({}). Nothing synthesized; "
+                "desk to rule.", handle, reason,
+            )
+            outcomes.append({**base, "action": "interrupted-unknown", "reason": reason})
+
+        # A crash inside our own close attempt: a close may already have run, so
+        # closing again could double the third message. Say so; do not retry.
+        if state == STAGE_CLOSING:
+            _record_unknown("close attempt already started")
+            continue
+
+        if not stage.get("day_submitted"):
+            # The day prompt was never confirmed as submitted: before-day.
+            _write_deal_stage(session_manager, key, {
+                **stage, "stage": STAGE_BEFORE_DAY, "checked_at_ms": _now_ms(),
+            })
+            logger.info("Deal: {} — chain cut before the day was submitted; nothing to resume", handle)
+            outcomes.append({**base, "action": "before-day"})
+            continue
+
+        # Cleared since the day opened means the day's content is gone; resuming a
+        # close would tidy a day nobody can read.
+        goodnight_ms = _iso_to_ms(_session_metadata(session_manager, key).get("_last_goodnight"))
+        opened_ms = max(opens) if opens else 0
+        if goodnight_ms and opened_ms and goodnight_ms >= opened_ms:
+            _record_unknown("session cleared after the day opened")
+            continue
+
+        if close_text is None:
+            _record_unknown("no close text at " + CLOSE_FILE)
+            continue
+
+        # One close, labelled, and a marker written first so a crash inside it is
+        # never mistaken for silence.
+        attempt = f"recovery-{uuid.uuid4().hex[:8]}"
+        _write_deal_stage(session_manager, key, {
+            **stage,
+            "stage": STAGE_CLOSING,
+            "close_attempt": attempt,
+            "closed_for_opens_ms": opens,
+            "checked_at_ms": _now_ms(),
+        })
+        label = (
+            "Your day's close was interrupted by a restart, so it never arrived. "
+            "This is the close that would have followed it — nothing about your day is being redone."
+        )
+        try:
+            await _close_the_day(
+                submit_turn=submit_turn,
+                workspace=workspace,
+                handle=handle,
+                work_key=key,
+                fold_delivery=type("_Recovered", (), {"id": attempt})(),
+                fold_chat_id=stage.get("chat_id") or key.split(":", 1)[-1],
+                session_manager=session_manager,
+                label=label,
+            )
+        except Exception as exc:  # noqa: BLE001 - a recovery must not kill the start
+            logger.exception("Deal: recovery close failed for {}", handle)
+            _record_unknown(f"close submission failed: {exc.__class__.__name__}")
+            continue
+        outcomes.append({
+            **base,
+            "action": "resumed-close",
+            "attempt": attempt,
+            "superseded": base["superseded_opens_ms"],
+        })
+    return outcomes

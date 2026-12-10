@@ -954,6 +954,28 @@ def _run_gateway(
             # accepting new input.  That makes a new user message reliably
             # supersede an old recoverable turn instead of racing its queue.
             await recovery.scan()
+            async def _recover_interrupted_deal_days() -> None:
+                """Resume or name days whose chain a restart cut (#1030, 2026-12-10).
+
+                The Deal chain (fold -> day -> tidy) lives inside a delivery's task,
+                so a shutdown cuts the chain, not the delivery: the day stayed open,
+                no tidy ran, and nothing recorded the cut. This asks deal.py to
+                resume one labelled close where the stage is unambiguous, and to
+                record `day interrupted; stage unknown` where it is not. It never
+                synthesizes a tidy and never opens a day or a fold.
+                """
+                try:
+                    await asyncio.sleep(5)  # let the channels come up first
+                    outcomes = await deal.recover_interrupted_days(
+                        session_manager=session_manager,
+                        workspace=config.workspace_path,
+                        submit_turn=agent.submit_local_trigger_turn,
+                    )
+                    for row in outcomes:
+                        logger.info("Deal recovery: {}", row)
+                except Exception:
+                    logger.exception("Deal recovery failed at start")
+
             async def _run_agent() -> None:
                 try:
                     await mcp_provider.connect()
@@ -1000,6 +1022,10 @@ def _run_gateway(
                         ),
                     ),
                     name="nanobot-local-triggers",
+                ),
+                asyncio.create_task(
+                    _recover_interrupted_deal_days(),
+                    name="nanobot-deal-recovery",
                 ),
                 asyncio.create_task(
                     _monitor_local_clients(),
