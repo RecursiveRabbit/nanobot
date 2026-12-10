@@ -1384,10 +1384,16 @@ def test_the_artifact_is_not_an_input_the_sweep_still_requeues_a_stranded_page(
 _TOOL = Path(__file__).resolve().parents[3] / "workspace" / "bin" / "trigger-claims.py"
 
 
+def _start_token(pid: int) -> int:
+    with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+        return int(f.read().rsplit(")", 1)[1].split()[19])
+
+
 @pytest.mark.skipif(not _TOOL.exists(), reason="observers live in the workspace checkout")
-def test_the_observer_calls_a_live_owner_held_and_a_dead_owner_stale(tmp_path: Path) -> None:
+def test_the_observer_reports_held_not_held_stale_and_unknown(tmp_path: Path) -> None:
     import subprocess
     import sys
+    import time as _time
 
     store = LocalTriggerStore(tmp_path)
     trigger = store.create(
@@ -1395,6 +1401,17 @@ def test_the_observer_calls_a_live_owner_held_and_a_dead_owner_stale(tmp_path: P
     )
     page = _strand(store, trigger, "claimed, not started", status="queued")
     env = {**os.environ, "TRIGGERS_DIR": str(tmp_path / "triggers")}
+    now = int(_time.time() * 1000)
+    good_token = _start_token(os.getpid())
+
+    def publish(**overrides) -> None:
+        payload = {
+            "version": 1, "pid": os.getpid(), "pid_start_ticks": good_token,
+            "started_at_ms": now, "updated_at_ms": now,
+            "inflight": [str(page.id)], "closed": False,
+        }
+        payload.update(overrides)
+        store.write_runner_owner(payload)
 
     def run() -> dict:
         out = subprocess.run(
@@ -1403,28 +1420,38 @@ def test_the_observer_calls_a_live_owner_held_and_a_dead_owner_stale(tmp_path: P
         )
         return json.loads(out.stdout)
 
-    # 1. the live runner (this test process) holds it. started_at_ms must agree
-    #    with the pid's own start time, or the artifact reads as a reused pid.
-    import time as _time
-    store.write_runner_owner({
-        "version": 1, "pid": os.getpid(), "started_at_ms": int(_time.time() * 1000),
-        "updated_at_ms": 3_000_000_000_000, "inflight": [str(page.id)], "closed": False,
-    })
-    live = run()
-    assert live["runner_owner"]["state"] == "HELD"
-    assert live["processing"][0]["verdict"] == "HELD"
+    # 1. HELD — and the no-write control: updated_at_ms an hour old changes nothing.
+    publish(updated_at_ms=now - 3_600_000)
+    held = run()
+    assert held["runner_owner"]["state"] == "HELD", held["runner_owner"]
+    assert held["processing"][0]["verdict"] == "HELD"
 
-    # 2. the same artifact with a dead owner reads STALE, not healthy
-    store.write_runner_owner({
-        "version": 1, "pid": 999999, "started_at_ms": 1,
-        "updated_at_ms": 3_000_000_000_000, "inflight": [str(page.id)], "closed": False,
-    })
-    dead = run()
-    assert dead["runner_owner"]["state"] == "STALE"
-    assert dead["processing"][0]["verdict"] == "STALE"
+    # 2. a VERIFIED publisher that does not list it — absence means something
+    publish(inflight=[])
+    absent = run()
+    assert absent["processing"][0]["verdict"] == "NOT-HELD"
 
-    # 3. no artifact at all reads NONE and leaves the old verdicts alone
+    # 3. pid-reuse control: the pid is alive but its start token is not the one
+    #    recorded, so the listed id is STALE, not HELD.
+    publish(pid_start_ticks=1)
+    reused = run()
+    assert reused["runner_owner"]["state"] == "STALE", reused["runner_owner"]
+    assert "start token" in reused["runner_owner"]["reason"]
+    assert reused["processing"][0]["verdict"] == "STALE"
+
+    # 4. absent under an UNVERIFIED publisher — absence proves nothing
+    publish(pid_start_ticks=1, inflight=[])
+    unknown = run()
+    assert unknown["processing"][0]["verdict"] == "UNKNOWN"
+
+    # 5. an unreadable artifact is UNKNOWN, never "not held"
+    store.owner_path.write_text("not json at all", encoding="utf-8")
+    broken = run()
+    assert broken["runner_owner"]["state"] == "UNKNOWN"
+    assert broken["processing"][0]["verdict"] == "UNKNOWN"
+
+    # 6. no artifact at all is the same honest answer
     store.owner_path.unlink()
     none = run()
-    assert none["runner_owner"]["state"] == "NONE"
-    assert none["processing"][0]["verdict"] in ("WAITING", "WEDGED")
+    assert none["runner_owner"]["reason"] == "no artifact"
+    assert none["processing"][0]["verdict"] == "UNKNOWN"

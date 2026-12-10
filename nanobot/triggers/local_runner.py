@@ -72,11 +72,28 @@ async def run_local_trigger_queue(
     owner_pid = os.getpid()
     owner_started_at_ms = int(time.time() * 1000)
 
+    def _proc_start_ticks(pid: int) -> int | None:
+        """The process's start token: /proc/<pid>/stat field 22 (starttime).
+
+        This, not the pid alone, is the identity: a reused pid is a different
+        process with a different token, and comparing tokens is exact where a
+        timestamp comparison needs a tolerance that is itself a guess.
+        """
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            return int(fields[19])
+        except Exception:
+            return None
+
+    owner_start_ticks = _proc_start_ticks(owner_pid)
+
     def _publish_owner(*, closed: bool = False) -> None:
         try:
             store.write_runner_owner({
                 "version": 1,
                 "pid": owner_pid,
+                "pid_start_ticks": owner_start_ticks,
                 "started_at_ms": owner_started_at_ms,
                 "updated_at_ms": int(time.time() * 1000),
                 "inflight": sorted(inflight),
