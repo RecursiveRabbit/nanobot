@@ -17,7 +17,10 @@ from loguru import logger
 
 from nanobot.triggers.local_types import LocalTrigger, TriggerDelivery, TriggerRunRecord
 from nanobot.utils.helpers import truncate_text
-from nanobot.utils.run_records import write_run_record as write_automation_run_record
+from nanobot.utils.run_records import (
+    safe_run_record_name,
+    write_run_record as write_automation_run_record,
+)
 
 _TRIGGER_ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _MAX_RUN_HISTORY = 20
@@ -375,7 +378,27 @@ class LocalTriggerStore:
         error: str | None = None,
         response: str | None = None,
     ) -> Path:
-        """Write the durable audit record for one local trigger delivery."""
+        """Write the durable audit record for one local trigger delivery.
+
+        The clocks in this record are NOT interchangeable (#1022, 2026-12-10):
+
+        - ``created_at_ms``: when the page was minted — the decision/queue time.
+        - ``dispatched_at_ms``: the FIRST hand-off to ``submit_turn``, written on
+          the first ``processing`` write and carried forward by every later
+          write. The recipient's session starts its turn at that moment, so a
+          single published "wake lag" is ``created_at_ms -> dispatched_at_ms``.
+        - ``updated_at_ms``: when this record was last written. On ``ok`` or
+          ``error`` it is the close of the turn; on ``processing`` it is that
+          write; on ``queued`` it is the enqueue itself. Read as a claim or an
+          attempt time, a ``queued`` record reports a 0.0 s lag for a page
+          nobody has started.
+        - ``dispatches``: how many times the page was handed to
+          ``submit_turn``. ``dispatches == 1`` is the exactly-once claim a
+          reader can check.
+        - ``attempts``: how many times the page was RE-QUEUED after a failure or
+          a stranded requeue — the retry counter and its ceiling — never the
+          count of dispatches.
+        """
         if trigger is None:
             trigger = self.get(delivery.trigger_id)
         record = _delivery_run_record(delivery, trigger)
@@ -384,7 +407,37 @@ class LocalTriggerStore:
             record["error"] = _run_record_text(error)
         if response is not None:
             record["response"] = _run_record_text(response)
+        record.update(self._delivery_run_clock(delivery.id, status))
         return self.write_run_record(delivery.id, record)
+
+    def _delivery_run_clock(self, delivery_id: str, status: str) -> dict[str, int]:
+        """Carry the dispatch stamp forward, and count one dispatch per processing write.
+
+        ``write_run_record`` replaces the record on every write, so the stamp has
+        to be read back and carried or the ``ok`` write would erase the moment the
+        page was handed over. Nothing is invented: a page that never reached
+        ``processing`` has no dispatch fields at all.
+        """
+        prior: dict[str, Any] = {}
+        path = self.runs_dir / f"{safe_run_record_name(delivery_id)}.json"
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prior = loaded
+        except (OSError, ValueError):
+            prior = {}
+        dispatches = int(prior.get("dispatches") or 0)
+        dispatched_at_ms = prior.get("dispatched_at_ms")
+        if status == "processing":
+            dispatches += 1
+            if dispatched_at_ms is None:
+                dispatched_at_ms = _now_ms()
+        clock: dict[str, int] = {}
+        if dispatched_at_ms is not None:
+            clock["dispatched_at_ms"] = int(dispatched_at_ms)
+        if dispatches:
+            clock["dispatches"] = dispatches
+        return clock
 
     def _ensure_dirs(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)

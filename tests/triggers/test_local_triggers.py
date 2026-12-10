@@ -216,6 +216,71 @@ def test_delivery_run_record_truncates_large_content_and_response(tmp_path: Path
     assert len(final_record["response"]) < len(large_response)
 
 
+# --- the run record's clocks (#1022) -----------------------------------------
+#
+# 2026-12-10. Two readers of the same four deliveries called the same number
+# "attempted" and "claimed" and got 0.0 s and 5m03 s, because `updated_at_ms` is
+# stamped on every write and on a `queued` record it equals `created_at_ms`. A
+# page nobody had started therefore reported a zero lag. The record now carries
+# the dispatch stamp and a dispatch count; `attempts` stays the retry counter it
+# always was, and says so in the writer's docstring.
+
+def test_run_record_stamps_the_dispatch_and_leaves_a_queued_page_unstamped(tmp_path: Path) -> None:
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="clocks",
+        channel="websocket",
+        chat_id="chat-1",
+        session_key="websocket:chat-1",
+    )
+    delivery = store.enqueue(trigger.id, "queued")
+
+    queued = _read_run_record(store, delivery.id)
+    assert queued["status"] == "queued"
+    assert "dispatches" not in queued
+    assert "dispatched_at_ms" not in queued
+
+    store.write_delivery_run_record(delivery, trigger=trigger, status="processing")
+    processing = _read_run_record(store, delivery.id)
+    first_dispatch = processing["dispatched_at_ms"]
+    assert processing["dispatches"] == 1
+    assert first_dispatch >= processing["created_at_ms"]
+
+    store.write_delivery_run_record(delivery, trigger=trigger, status="ok", response="done")
+    done = _read_run_record(store, delivery.id)
+    assert done["status"] == "ok"
+    assert done["dispatches"] == 1
+    assert done["dispatched_at_ms"] == first_dispatch  # carried, not re-stamped by the ok write
+    assert done["attempts"] == 0  # a completed first dispatch is not a retry
+
+
+def test_a_requeued_page_counts_a_second_dispatch_and_keeps_the_first_stamp(tmp_path: Path) -> None:
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="clocks",
+        channel="websocket",
+        chat_id="chat-1",
+        session_key="websocket:chat-1",
+    )
+    delivery = store.enqueue(trigger.id, "queued")
+    claimed = store.claim_deliveries()
+    assert len(claimed) == 1
+    store.write_delivery_run_record(claimed[0], trigger=trigger, status="processing")
+    first_dispatch = _read_run_record(store, delivery.id)["dispatched_at_ms"]
+
+    # The page is claimed, so retry_delivery can put it back in the inbox — this
+    # is the stranded/failed path the runner takes, not a second enqueue.
+    assert store.retry_delivery(claimed[0], "turn failed") is True
+    reclaimed = store.claim_deliveries()
+    assert len(reclaimed) == 1
+    store.write_delivery_run_record(reclaimed[0], trigger=trigger, status="processing")
+
+    second = _read_run_record(store, delivery.id)
+    assert second["dispatches"] == 2
+    assert second["dispatched_at_ms"] == first_dispatch
+    assert second["attempts"] == 1
+
+
 def test_delete_removes_delivery_files_for_trigger(tmp_path: Path) -> None:
     store = LocalTriggerStore(tmp_path)
     trigger = store.create(
