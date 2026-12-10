@@ -54,7 +54,28 @@ class LocalTriggerStore:
         self._warned_stranded: set[str] = set()
         self.failed_dir = self.root / "failed"
         self.runs_dir = self.root / "runs"
+        self.owner_path = self.root / "runner-owner.json"
         self._lock = FileLock(str(self.root / ".lock"))
+
+    def write_runner_owner(self, payload: dict[str, Any]) -> Path:
+        """Publish which deliveries the live runner currently holds (#1042).
+
+        A publication, not an input: nothing in the delivery path reads this
+        file, and a stale copy is evidence for a human, never permission to
+        requeue anything. Atomic write (tmp + rename), so a reader never sees a
+        half-written list.
+        """
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._atomic_write(self.owner_path, json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        return self.owner_path
+
+    def read_runner_owner(self) -> dict[str, Any] | None:
+        """The last published ownership record, or None when none was written."""
+        try:
+            data = json.loads(self.owner_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
 
     def create(
         self,

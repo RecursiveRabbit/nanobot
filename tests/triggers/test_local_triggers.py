@@ -1322,3 +1322,109 @@ def test_the_sweep_leaves_a_page_it_was_told_is_in_flight(tmp_path: Path) -> Non
 
     # and without the exclusion it is the stranded page the sweep exists for
     assert store.requeue_stranded_deliveries() == 1
+
+
+# --- ownership artifact (#1042): publish, never decide ------------------------
+
+@pytest.mark.asyncio
+async def test_the_runner_publishes_the_ids_it_holds(tmp_path: Path) -> None:
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="slow", channel="websocket", chat_id="c1", session_key="websocket:slow"
+    )
+    delivery = store.enqueue(trigger.id, "slow turn")
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def submit_turn(msg: InboundMessage) -> OutboundMessage:
+        started.set()
+        await release.wait()
+        return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id, content="done")
+
+    task = asyncio.create_task(
+        run_local_trigger_queue(
+            store=store, submit_turn=submit_turn,
+            is_channel_enabled=_channel_is_enabled, poll_interval_s=0.01,
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        published = store.read_runner_owner()
+        assert published is not None
+        assert published["pid"] == os.getpid()
+        assert delivery.id in published["inflight"]
+        assert published["closed"] is False
+    finally:
+        release.set()
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+def test_the_artifact_is_not_an_input_the_sweep_still_requeues_a_stranded_page(
+    tmp_path: Path,
+) -> None:
+    # A stale artifact naming a page is EVIDENCE, never permission. The sweep does
+    # not read the artifact at all, so a dead owner cannot suppress a real rescue.
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="fold", channel="websocket", chat_id="c1", session_key="websocket:c1"
+    )
+    stranded = _strand(store, trigger, "abandoned by a dead task", status="queued")
+    store.write_runner_owner({
+        "version": 1, "pid": 999999, "started_at_ms": 1,
+        "updated_at_ms": 3_000_000_000_000, "inflight": [stranded.id], "closed": False,
+    })
+
+    assert store.requeue_stranded_deliveries() == 1
+    assert not (stranded.path and stranded.path.exists())
+
+
+_TOOL = Path(__file__).resolve().parents[3] / "workspace" / "bin" / "trigger-claims.py"
+
+
+@pytest.mark.skipif(not _TOOL.exists(), reason="observers live in the workspace checkout")
+def test_the_observer_calls_a_live_owner_held_and_a_dead_owner_stale(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="fold", channel="websocket", chat_id="c1", session_key="websocket:c1"
+    )
+    page = _strand(store, trigger, "claimed, not started", status="queued")
+    env = {**os.environ, "TRIGGERS_DIR": str(tmp_path / "triggers")}
+
+    def run() -> dict:
+        out = subprocess.run(
+            [sys.executable, str(_TOOL), "--json"],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        return json.loads(out.stdout)
+
+    # 1. the live runner (this test process) holds it. started_at_ms must agree
+    #    with the pid's own start time, or the artifact reads as a reused pid.
+    import time as _time
+    store.write_runner_owner({
+        "version": 1, "pid": os.getpid(), "started_at_ms": int(_time.time() * 1000),
+        "updated_at_ms": 3_000_000_000_000, "inflight": [str(page.id)], "closed": False,
+    })
+    live = run()
+    assert live["runner_owner"]["state"] == "HELD"
+    assert live["processing"][0]["verdict"] == "HELD"
+
+    # 2. the same artifact with a dead owner reads STALE, not healthy
+    store.write_runner_owner({
+        "version": 1, "pid": 999999, "started_at_ms": 1,
+        "updated_at_ms": 3_000_000_000_000, "inflight": [str(page.id)], "closed": False,
+    })
+    dead = run()
+    assert dead["runner_owner"]["state"] == "STALE"
+    assert dead["processing"][0]["verdict"] == "STALE"
+
+    # 3. no artifact at all reads NONE and leaves the old verdicts alone
+    store.owner_path.unlink()
+    none = run()
+    assert none["runner_owner"]["state"] == "NONE"
+    assert none["processing"][0]["verdict"] in ("WAITING", "WEDGED")

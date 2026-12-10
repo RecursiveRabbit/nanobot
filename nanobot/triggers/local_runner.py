@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -64,6 +65,26 @@ async def run_local_trigger_queue(
     session_tail: dict[str, asyncio.Task] = {}
     inflight: dict[str, asyncio.Task] = {}
 
+    # Ownership publication (#1042): a read-only artifact so the observers can
+    # tell "held by this runner" from "abandoned by a dead task". It is written
+    # here and read by tools only — no delivery decision consults it, because a
+    # stale copy must never be permission to requeue.
+    owner_pid = os.getpid()
+    owner_started_at_ms = int(time.time() * 1000)
+
+    def _publish_owner(*, closed: bool = False) -> None:
+        try:
+            store.write_runner_owner({
+                "version": 1,
+                "pid": owner_pid,
+                "started_at_ms": owner_started_at_ms,
+                "updated_at_ms": int(time.time() * 1000),
+                "inflight": sorted(inflight),
+                "closed": closed,
+            })
+        except Exception:
+            logger.exception("Trigger: could not publish runner ownership")
+
     async def _sleep_or_drain() -> None:
         """The loop's only await outside the per-delivery tasks, and so the only
         place cancellation lands. Drain first: a cancelled delivery takes its own
@@ -75,6 +96,7 @@ async def run_local_trigger_queue(
                 task.cancel()
             if inflight:
                 await asyncio.gather(*inflight.values(), return_exceptions=True)
+            _publish_owner(closed=True)
             raise
 
     while True:
@@ -117,8 +139,11 @@ async def run_local_trigger_queue(
                 inflight.pop(_id, None)
                 if session_tail.get(_key) is t:
                     session_tail.pop(_key, None)
+                _publish_owner()
 
             task.add_done_callback(_forget)
+
+        _publish_owner()
 
         # Yield. The claim path is synchronous, so without an await here the
         # tasks above would never start and the loop would spin on file reads.
