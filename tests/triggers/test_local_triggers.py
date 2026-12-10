@@ -1247,3 +1247,78 @@ def test_the_recorded_deal_stage_survives_a_later_write(tmp_path: Path) -> None:
                                     extra={"deal_stage": "day-open", "deal_stage_at_ms": 1})
     store.write_delivery_run_record(delivery, trigger=trigger, status="ok", response="again")
     assert _read_run_record(store, delivery.id)["deal_stage"] == "day-open"
+
+
+# --- #16's remaining case: claimed-waiting vs abandoned, in one fixture --------
+#
+# The desk's fixture (2026-12-05): one genuinely stranded page, one legitimately
+# claimed-waiting page, and a non-empty inbox, each delivered exactly once. With
+# the concurrent dispatcher (#163) the "waiting its turn" state is common and can
+# last a long time, so the distinction matters more than it did when the sweep
+# was idle-only. The guard is structural: the sweep runs only when nothing is in
+# flight. This row pins that, and it fails if the gate is removed.
+
+@pytest.mark.asyncio
+async def test_a_stranded_page_is_not_requeued_while_a_delivery_is_in_flight(
+    tmp_path: Path,
+) -> None:
+    store = LocalTriggerStore(tmp_path)
+    slow = store.create(
+        name="slow", channel="websocket", chat_id="c1", session_key="websocket:slow"
+    )
+    other = store.create(
+        name="other", channel="websocket", chat_id="c2", session_key="websocket:other"
+    )
+    store.enqueue(slow.id, "slow turn")
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def submit_turn(msg: InboundMessage) -> OutboundMessage:
+        if msg.content == "slow turn":
+            started.set()
+            await release.wait()
+        return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id, content="done")
+
+    task = asyncio.create_task(
+        run_local_trigger_queue(
+            store=store,
+            submit_turn=submit_turn,
+            is_channel_enabled=_channel_is_enabled,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        # A page abandoned by a dead task appears WHILE another delivery is in
+        # flight, and a second page keeps the inbox non-empty.
+        abandoned = _abandon_in_processing(store, other, "tdl_abandoned_16", "queued")
+        store.enqueue(other.id, "inbox page")
+        for _ in range(20):          # several loop iterations with inflight non-empty
+            await asyncio.sleep(0.01)
+        assert abandoned.exists(), "a page was pulled out of processing while a turn was live"
+        record = _read_run_record(store, "tdl_abandoned_16")
+        assert record.get("attempts") in (None, 0)
+        assert "requeued" not in (record.get("last_error") or "")
+    finally:
+        release.set()
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+def test_the_sweep_leaves_a_page_it_was_told_is_in_flight(tmp_path: Path) -> None:
+    # The other half of the same distinction, at the predicate: an id passed in
+    # ``exclude`` is held by the live runner and must not be requeued even if the
+    # sweep is called directly.
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="fold", channel="websocket", chat_id="c1", session_key="websocket:c1"
+    )
+    held = _strand(store, trigger, "held by the runner", status="queued")
+
+    assert store.requeue_stranded_deliveries(exclude={held.id}) == 0
+    assert held.path is not None and held.path.exists()
+
+    # and without the exclusion it is the stranded page the sweep exists for
+    assert store.requeue_stranded_deliveries() == 1
