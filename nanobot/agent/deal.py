@@ -382,6 +382,7 @@ async def recover_interrupted_days(
         row.get("key") for row in (session_manager.list_sessions() or [])
         if isinstance(row, dict) and row.get("key")
     ]
+    staged = 0
     for key in candidates:
         if not isinstance(key, str) or not key:
             continue
@@ -389,6 +390,7 @@ async def recover_interrupted_days(
         state = stage.get("stage")
         if state not in (STAGE_DAY_OPEN, STAGE_CLOSING):
             continue
+        staged += 1
         handle = stage.get("handle") or _label_for(session_manager, key)
         opens = [int(v) for v in (stage.get("opens_ms") or []) if isinstance(v, int)]
         base = {
@@ -474,4 +476,13 @@ async def recover_interrupted_days(
             "attempt": attempt,
             "superseded": base["superseded_opens_ms"],
         })
+    # Say that the scan ran, even when it had nothing to do. A no-op that logs
+    # nothing is indistinguishable from a task that never started — the 06:42
+    # start had to be read by inference for exactly that reason.
+    logger.info(
+        "Deal recovery: scanned {} session(s); {} held a stage record; {} action(s)",
+        len([k for k in candidates if isinstance(k, str) and k]),
+        staged,
+        len(outcomes),
+    )
     return outcomes

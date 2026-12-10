@@ -240,3 +240,21 @@ async def test_a_crashed_close_attempt_is_not_retried(workspace: Path) -> None:
 
     assert out[0]["action"] == "interrupted-unknown"
     assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_scan_with_no_stage_records_is_a_no_op_and_returns_nothing(workspace: Path) -> None:
+    # The 06:42 start's case: recovery must do nothing, and it must still be
+    # visible that it ran (the log line says 'scanned N session(s); 0 held a
+    # stage record'). Silence would be indistinguishable from a task that never
+    # started — which is what the no-op had to be read by inference from.
+    sessions = _Sessions({"websocket:x": {}, "websocket:y": {"_last_goodnight": "2026-12-10T05:00:00+00:00"}})
+    sent = []
+
+    out = await deal.recover_interrupted_days(
+        session_manager=sessions, workspace=workspace,
+        submit_turn=lambda m: sent.append(m) or _done(),
+    )
+
+    assert out == []
+    assert sent == []
