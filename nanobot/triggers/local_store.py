@@ -381,6 +381,7 @@ class LocalTriggerStore:
         trigger: LocalTrigger | None = None,
         error: str | None = None,
         response: str | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> Path:
         """Write the durable audit record for one local trigger delivery.
 
@@ -411,6 +412,8 @@ class LocalTriggerStore:
             record["error"] = _run_record_text(error)
         if response is not None:
             record["response"] = _run_record_text(response)
+        if extra:
+            record.update(extra)
         record.update(self._delivery_run_clock(delivery.id, status))
         return self.write_run_record(delivery.id, record)
 
@@ -441,6 +444,11 @@ class LocalTriggerStore:
             clock["dispatched_at_ms"] = int(dispatched_at_ms)
         if dispatches:
             clock["dispatches"] = dispatches
+        # The Deal stage a chain was cut at is a fact about the delivery, not
+        # about this write: carry it forward so a re-dispatch cannot erase it.
+        for sticky in ("deal_stage", "deal_stage_at_ms"):
+            if sticky in prior and sticky not in clock:
+                clock[sticky] = prior[sticky]
         return clock
 
     def _ensure_dirs(self) -> None:

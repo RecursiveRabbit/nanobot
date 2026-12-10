@@ -1160,3 +1160,90 @@ async def test_a_delivery_cancelled_after_its_turn_finished_is_not_re_queued(
     assert record["status"] == "ok"        # the turn's outcome is not overwritten
     assert record["attempts"] == 0         # the page was NOT re-queued
     assert store.claim_deliveries() == []  # nothing left to run
+
+
+# --- the cancellation record names the Deal stage (#1030, desk ruling) --------
+
+async def _cancel_after_ok(store: LocalTriggerStore, trigger, delivery, *, deal_stage_for):
+    hang = asyncio.Event()
+
+    async def submit_turn(msg: InboundMessage) -> OutboundMessage:
+        return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id, content="Folded.")
+
+    async def after_delivery_ok(*_args, **_kwargs) -> None:
+        await hang.wait()  # the day chain, still running when the gateway stops
+
+    task = asyncio.create_task(
+        run_local_trigger_queue(
+            store=store,
+            submit_turn=submit_turn,
+            is_channel_enabled=_channel_is_enabled,
+            after_delivery_ok=after_delivery_ok,
+            deal_stage_for=deal_stage_for,
+            poll_interval_s=0.01,
+        )
+    )
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    try:
+        while loop.time() < deadline:
+            if _read_run_record(store, delivery.id).get("status") == "ok":
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_chain_records_the_deal_stage_it_was_cut_at(tmp_path: Path) -> None:
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="fold", channel="websocket", chat_id="chat-1",
+        session_key="websocket:chat-1", sender_id="daily-compaction",
+    )
+    delivery = store.enqueue(trigger.id, "It's time for the fold.")
+
+    await _cancel_after_ok(
+        store, trigger, delivery,
+        deal_stage_for=lambda key: {"stage": "day-open", "day_submitted": True},
+    )
+
+    record = _read_run_record(store, delivery.id)
+    assert record["status"] == "ok"          # the turn's outcome is not overwritten
+    assert record["deal_stage"] == "day-open"  # joined here, not inferred
+    assert isinstance(record["deal_stage_at_ms"], int)
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_stage_is_recorded_as_unknown_not_as_silence(tmp_path: Path) -> None:
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="fold", channel="websocket", chat_id="chat-1",
+        session_key="websocket:chat-1", sender_id="daily-compaction",
+    )
+    delivery = store.enqueue(trigger.id, "It's time for the fold.")
+
+    def _boom(_key: str):
+        raise RuntimeError("session store unavailable")
+
+    await _cancel_after_ok(store, trigger, delivery, deal_stage_for=_boom)
+
+    record = _read_run_record(store, delivery.id)
+    assert record["deal_stage"] == "unknown"
+
+
+def test_the_recorded_deal_stage_survives_a_later_write(tmp_path: Path) -> None:
+    # A re-dispatched page rewrites its record; the stage a chain was cut at is a
+    # fact about the delivery and must not be erased by that write.
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(
+        name="fold", channel="websocket", chat_id="chat-1",
+        session_key="websocket:chat-1", sender_id="daily-compaction",
+    )
+    delivery = store.enqueue(trigger.id, "x")
+    store.write_delivery_run_record(delivery, trigger=trigger, status="ok",
+                                    extra={"deal_stage": "day-open", "deal_stage_at_ms": 1})
+    store.write_delivery_run_record(delivery, trigger=trigger, status="ok", response="again")
+    assert _read_run_record(store, delivery.id)["deal_stage"] == "day-open"

@@ -1009,6 +1009,9 @@ def _run_gateway(
                         is_delivery_stale=lambda trigger, delivery: _fold_page_is_stale(
                             session_manager, trigger, delivery
                         ),
+                        deal_stage_for=lambda session_key: deal.read_deal_stage(
+                            session_manager, session_key
+                        ),
                         after_delivery_ok=lambda store, trigger, delivery, response_text, submit_turn: (
                             deal.chain_after_delivery(
                                 store=store,

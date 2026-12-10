@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -24,6 +25,7 @@ async def run_local_trigger_queue(
     is_channel_enabled: Callable[[str], bool],
     after_delivery_ok: Callable[[LocalTriggerStore, LocalTrigger, TriggerDelivery, str, Callable], Any] | None = None,
     is_delivery_stale: Callable[[LocalTrigger, TriggerDelivery], bool] | None = None,
+    deal_stage_for: Callable[[str], dict[str, Any] | None] | None = None,
     poll_interval_s: float = 0.5,
     batch_size: int = 20,
 ) -> None:
@@ -105,6 +107,7 @@ async def run_local_trigger_queue(
                     is_channel_enabled=is_channel_enabled,
                     after_delivery_ok=after_delivery_ok,
                     is_delivery_stale=is_delivery_stale,
+                    deal_stage_for=deal_stage_for,
                 )
             )
             session_tail[key] = task
@@ -170,6 +173,7 @@ async def _run_delivery_now(
     is_channel_enabled: Callable[[str], bool],
     after_delivery_ok: Callable[[LocalTriggerStore, LocalTrigger, TriggerDelivery, str, Callable], Any] | None = None,
     is_delivery_stale: Callable[[LocalTrigger, TriggerDelivery], bool] | None = None,
+    deal_stage_for: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> None:
     """One delivery's whole life, moved out of the loop unchanged.
 
@@ -194,10 +198,22 @@ async def _run_delivery_now(
         # retried at shutdown because its day chain outlived it, and the resident
         # folded a second time. A double fold is destructive; a late page is not.
         if store.run_record_status(delivery) in ("ok", "error"):
+            # #1030, desk ruling 2026-12-10: the record carries the Deal stage it
+            # was cut at, or an explicit `unknown`. The stage is owned by deal.py;
+            # this runner never reads session metadata itself. A callback that
+            # cannot answer degrades to `unknown`, loudly and in the record.
+            stage = _deal_stage_label(store, delivery, deal_stage_for)
             logger.warning(
-                "Trigger: delivery {} was cancelled AFTER its turn finished; completing "
-                "it rather than re-queuing (after-delivery chain cut)",
+                "Trigger: delivery {} was cancelled AFTER its turn finished (deal stage: {}); "
+                "completing it rather than re-queuing (after-delivery chain cut)",
                 delivery.id,
+                stage,
+            )
+            _write_delivery_run_record(
+                store,
+                delivery,
+                status="ok",
+                extra={"deal_stage": stage, "deal_stage_at_ms": int(time.time() * 1000)},
             )
             store.complete_delivery(delivery)
             raise
@@ -346,6 +362,33 @@ async def _deliver_delivery(
             )
 
 
+def _deal_stage_label(
+    store: LocalTriggerStore,
+    delivery: TriggerDelivery,
+    deal_stage_for: Callable[[str], dict[str, Any] | None] | None,
+) -> str:
+    """The Deal stage this delivery was cut at, or an explicit ``unknown``.
+
+    deal.py owns the stage; this asks, and never reads session metadata itself
+    (#1030, desk ruling 2026-12-10). No callback, no trigger, a raised error or a
+    stage with no name all answer ``unknown`` — a silent '' would look like a
+    stage that is not recorded, which is the fault this field exists to end.
+    """
+    if deal_stage_for is None:
+        return "unknown"
+    try:
+        trigger = store.get(delivery.trigger_id)
+        session_key = getattr(trigger, "session_key", None)
+        if not session_key:
+            return "unknown"
+        stage = deal_stage_for(session_key)
+    except Exception:
+        logger.exception("Trigger: deal stage read failed for delivery {}", delivery.id)
+        return "unknown"
+    value = stage.get("stage") if isinstance(stage, dict) else None
+    return value if isinstance(value, str) and value else "unknown"
+
+
 def _write_delivery_run_record(
     store: LocalTriggerStore,
     delivery: TriggerDelivery,
@@ -354,6 +397,7 @@ def _write_delivery_run_record(
     trigger: LocalTrigger | None = None,
     error: str | None = None,
     response: str | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> None:
     try:
         store.write_delivery_run_record(
@@ -362,6 +406,7 @@ def _write_delivery_run_record(
             status=status,
             error=error,
             response=response,
+            extra=extra,
         )
     except Exception:
         logger.exception(
