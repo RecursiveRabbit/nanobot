@@ -328,6 +328,12 @@ class GatewayConfig(Base):
     port: int = 18790
     restart_mode: Literal["auto", "exec", "spawn", "exit"] = "auto"
     heartbeat: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
+    #: The credential for the stop-session control (#148), which is POST-only on the
+    #: gateway's own HTTP server. Its own secret on purpose: "may stop a resident" and
+    #: "may obtain a WebUI session" are different powers, and sharing one credential
+    #: would make either of them reach further than it says. Empty = the control refuses
+    #: every call with 503 and publishes nothing.
+    stop_session_secret: str = ""
 
 
 class MCPServerConfig(Base):

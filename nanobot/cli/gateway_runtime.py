@@ -815,10 +815,69 @@ def _run_gateway(
         console.print("[yellow]✗[/yellow] Heartbeat: disabled")
 
     async def _health_server(host: str, health_port: int) -> None:
-        """Lightweight HTTP health endpoint on the gateway port."""
+        """HTTP health, and — since #148 — the stop-session control.
+
+        Two routes, one listener, and the second one is here because a method can only be
+        a method on a server that reads methods. The WebUI's listener
+        (`websockets.asyncio.server.serve`) answers GET and aborts everything else, so a
+        POST-only control could not live there; this server reads the request line and
+        the headers like an HTTP server should.
+        """
         import json as _json
 
+        from nanobot.bus.events import InboundMessage
+        from nanobot.gateway import stop_route
+
         connection_slots = asyncio.Semaphore(_GATEWAY_HEALTH_MAX_CONNECTIONS)
+
+        async def _read_request(
+            reader: asyncio.StreamReader,
+        ) -> tuple[str, str, dict[str, str], bytes]:
+            """Read one bounded request: request line, headers, and Content-Length body.
+
+            The old version read 4096 bytes once and parsed the request line, which is
+            enough for a GET and not enough for a POST: the body may arrive in a second
+            packet. Bounded at both ends — headers to 8 KiB, body to the route's own
+            MAX_BODY — so a slow or lying client cannot make this server hold memory.
+            """
+            buf = b""
+            header_cap = 8192
+            while b"\r\n\r\n" not in buf:
+                chunk = await asyncio.wait_for(
+                    reader.read(1024), timeout=_GATEWAY_HEALTH_READ_TIMEOUT_SECONDS,
+                )
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > header_cap:
+                    return "", "", {}, b""
+            head, _, body = buf.partition(b"\r\n\r\n")
+            lines = head.split(b"\r\n")
+            request_line = lines[0].decode("utf-8", errors="replace")
+            method, path = "", ""
+            parts = request_line.split(" ")
+            if len(parts) >= 2:
+                method, path = parts[0], parts[1]
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                key, _, value = line.partition(b":")
+                if key:
+                    headers[key.strip().lower().decode("latin-1")] = \
+                        value.strip().decode("latin-1")
+            try:
+                want = int(headers.get("content-length") or 0)
+            except ValueError:
+                want = -1
+            if want < 0 or want > stop_route.MAX_BODY:
+                return method, path, headers, b"\x00"   # oversize/lying length: refuse
+            while len(body) < want:
+                chunk = await asyncio.wait_for(
+                    reader.read(want - len(body)), timeout=_GATEWAY_HEALTH_READ_TIMEOUT_SECONDS,
+                )
+                if not chunk:
+                    break
+                body += chunk
+            return method, path, headers, body[:want]
 
         async def handle(
             reader: asyncio.StreamReader,
@@ -830,36 +889,54 @@ def _run_gateway(
 
             async with connection_slots:
                 try:
-                    data = await asyncio.wait_for(
-                        reader.read(4096),
-                        timeout=_GATEWAY_HEALTH_READ_TIMEOUT_SECONDS,
-                    )
-                    request_line = data.split(b"\r\n", 1)[0].decode(
-                        "utf-8", errors="replace",
-                    )
-                    method, path = "", ""
-                    parts = request_line.split(" ")
-                    if len(parts) >= 2:
-                        method, path = parts[0], parts[1]
+                    method, path, headers, body = await _read_request(reader)
+                    extra: list[tuple[str, str]] = []
 
                     if method == "GET" and path == "/health":
                         ready, payload = _gateway_readiness_payload(channels)
-                        body = _json.dumps(payload)
+                        body_text = _json.dumps(payload)
                         status = "200 OK" if ready else "503 Service Unavailable"
                         content_type = "application/json"
+                    elif path.split("?", 1)[0] == stop_route.STOP_PATH:
+                        reply = await stop_route.dispatch(
+                            method=method,
+                            headers=headers,
+                            body=body if body != b"\x00" else b"",
+                            secret=getattr(config.gateway, "stop_session_secret", "") or "",
+                            publish=lambda ch, chat: bus.publish_inbound(
+                                InboundMessage(
+                                    channel=ch,
+                                    sender_id="stop-session-control",
+                                    chat_id=chat,
+                                    content="/stop",
+                                    metadata={"source": "stop-session-control"},
+                                )
+                            ),
+                            path_hint=f"{host}:{health_port}{stop_route.STOP_PATH}",
+                        )
+                        if body == b"\x00":        # the body lied about its length
+                            reply = stop_route.Reply(
+                                "413 Payload Too Large", "text/plain; charset=utf-8",
+                                f"body must be at most {stop_route.MAX_BODY} bytes", [],
+                            )
+                        status, content_type, body_text = (
+                            reply.status, reply.content_type, reply.body,
+                        )
+                        extra = reply.extra_headers
                     else:
-                        body = "Not Found"
+                        body_text = "Not Found"
                         status = "404 Not Found"
                         content_type = "text/plain"
 
-                    resp = (
+                    head = (
                         f"HTTP/1.0 {status}\r\n"
                         f"Content-Type: {content_type}\r\n"
-                        f"Content-Length: {len(body)}\r\n"
+                        f"Content-Length: {len(body_text.encode())}\r\n"
                         "Connection: close\r\n"
-                        f"\r\n{body}"
                     )
-                    writer.write(resp.encode())
+                    for name, value in extra:
+                        head += f"{name}: {value}\r\n"
+                    writer.write(head.encode() + b"\r\n" + body_text.encode())
                     await writer.drain()
                 except (asyncio.TimeoutError, ConnectionError):
                     pass

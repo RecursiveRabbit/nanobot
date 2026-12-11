@@ -1,18 +1,23 @@
-"""#148: stop-session must not act without a credential, and must refuse when it has none.
+"""#148: the WebUI's stop-session route no longer acts at all — it points at the real one.
 
-WHY THIS EXISTS. The route publishes `/stop` for one session, which cancels that session's
-active tasks and drains its pending queue. Measured 2026-12-07: TheMachine's config has
-neither `token_issue_secret` nor `token` set, and the guard was
+WHY THIS EXISTS, in three dates. 2026-12-07: the route published `/stop` for one session on
+a GET, and its only guard short-circuited when no secret was configured — on TheMachine
+that meant any mesh-sealed host, or a browser address bar, could stop a resident's turn.
+2026-12-08: it failed closed (no secret -> 503, wrong credential -> 401). 2026-12-11: the
+desk rejected that as the fix — *bearer-on-GET is a different design, not a silent
+substitute* — because a method is part of what a control is.
 
-    secret = token_issue_secret or token
-    if secret and not matches(...): 401
+So the control moved to the gateway's own HTTP server, where a method really is a method:
 
-so with both empty the only check short-circuited and any GET on the URL stopped a
-resident's turn. Every mesh-sealed host could do it, and so could a browser address bar.
+    POST /stop-session      X-Stop-Secret: <secret>      {"channel": ..., "chat_id": ...}
 
-The three rows below are the whole requirement: it refuses when it cannot authenticate, it
-refuses a wrong credential, and with a right one it publishes exactly one `/stop` for
-exactly the session named — nothing wider.
+and this route answers every method with 405 and `Allow: POST`. It was kept rather than
+deleted so that a stale caller is told where the control went, instead of getting a 404
+that reads like a bug.
+
+The rows below are deliberately thin: this handler must ACT ON NOTHING, whatever it is
+asked and whatever credential it is offered. The behaviour that matters is in
+`tests/gateway/test_stop_route.py`.
 """
 
 from __future__ import annotations
@@ -21,7 +26,6 @@ import asyncio
 from types import SimpleNamespace
 from typing import cast
 
-import pytest
 from websockets.datastructures import Headers
 from websockets.http11 import Request as WsRequest
 
@@ -29,11 +33,10 @@ from nanobot.channels.websocket.runtime import WebSocketConfig
 from nanobot.webui.ws_http import GatewayHTTPHandler
 
 SECRET = "control-secret-for-the-test"
+PATH = "/api/webui/stop-session?channel=websocket&chat_id=0c417c1f-ba82-4ba2-a969-86fa50ffe6a3"
 
 
 class _Bus:
-    """Collects what the handler publishes; publishes nothing itself."""
-
     def __init__(self) -> None:
         self.published: list = []
 
@@ -53,50 +56,52 @@ def _handler(*, secret: str | None) -> tuple[GatewayHTTPHandler, _Bus]:
     return handler, bus
 
 
-def _request(path: str, *, bearer: str | None = None) -> WsRequest:
+def _request(*, bearer: str | None = None) -> WsRequest:
     headers = Headers({"Authorization": f"Bearer {bearer}"} if bearer else {})
-    return cast(WsRequest, SimpleNamespace(headers=headers, path=path))
+    return cast(WsRequest, SimpleNamespace(headers=headers, path=PATH))
 
 
 def _call(handler: GatewayHTTPHandler, request: WsRequest):
     return asyncio.run(handler._handle_stop_session(request))
 
 
-PATH = "/api/webui/stop-session?channel=websocket&chat_id=0c417c1f-ba82-4ba2-a969-86fa50ffe6a3"
+def _allow_header(response) -> str:
+    headers = getattr(response, "headers", None) or {}
+    for name, value in dict(headers).items():
+        if name.lower() == "allow":
+            return value
+    return ""
 
 
-def test_with_no_secret_configured_it_refuses_and_publishes_nothing():
-    """FAIL CLOSED. This is the branch that was a no-op, and it is the one that mattered:
-    an empty config used to mean 'no credential required' on a control that stops work."""
-    handler, bus = _handler(secret=None)
-
-    response = _call(handler, _request(PATH))
-
-    assert getattr(response, "status_code", None) == 503, response
-    assert bus.published == [], "a refused call must not publish a /stop"
-
-
-def test_a_wrong_credential_is_401_and_publishes_nothing():
+def test_a_get_is_405_with_allow_post_and_publishes_nothing():
     handler, bus = _handler(secret=SECRET)
 
-    response = _call(handler, _request(PATH, bearer="not-the-secret"))
+    response = _call(handler, _request())
 
-    assert getattr(response, "status_code", None) == 401, response
+    assert getattr(response, "status_code", None) == 405, response
+    assert _allow_header(response) == "POST", dict(getattr(response, "headers", {}) or {})
+    assert b"/stop-session" in response.body, response.body
+    assert bus.published == [], "this route must act on nothing"
+
+
+def test_the_old_bearer_opens_nothing_here():
+    """The credential that used to work on this URL now buys a 405 and a sentence.
+
+    This is the row the desk's rejection is about: method is not a detail, and a caller
+    holding a real secret must be moved to the endpoint that *is* the control.
+    """
+    handler, bus = _handler(secret=SECRET)
+
+    response = _call(handler, _request(bearer=SECRET))
+
+    assert getattr(response, "status_code", None) == 405, response
     assert bus.published == []
 
 
-def test_the_right_credential_stops_exactly_the_named_session():
-    """One session, by channel and chat id — the cancellation and drain semantics are the
-    command router's (`cmd_stop`), and this row pins that we hand it only that session."""
-    handler, bus = _handler(secret=SECRET)
+def test_no_configuration_makes_this_route_act():
+    handler, bus = _handler(secret=None)
 
-    response = _call(handler, _request(PATH, bearer=SECRET))
+    response = _call(handler, _request())
 
-    assert getattr(response, "status_code", None) == 200, response
-    assert len(bus.published) == 1
-    msg = bus.published[0]
-    assert msg.channel == "websocket"
-    assert msg.chat_id == "0c417c1f-ba82-4ba2-a969-86fa50ffe6a3"
-    assert msg.content.strip() == "/stop"
-    # nothing about the message can widen the blast radius to another session
-    assert msg.session_key_override is None
+    assert getattr(response, "status_code", None) == 405, response
+    assert bus.published == []

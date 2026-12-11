@@ -29,6 +29,7 @@ from nanobot.command.builtin import builtin_command_palette
 from nanobot.cron.session_turns import is_bound_cron_job
 from nanobot.cron.types import CronJob, CronSchedule
 from nanobot.security.workspace_access import WorkspaceScope
+from nanobot.gateway import stop_route as _stop_route
 from nanobot.session.manager import SessionManager
 from nanobot.session.recovery import RecoveryActionError
 from nanobot.session.session_handles import (
@@ -1372,53 +1373,28 @@ class GatewayHTTPHandler:
         return None
 
     async def _handle_stop_session(self, request: WsRequest) -> Response:
-        """Publish /stop for one channel session — an operator control, never a URL (#148).
+        """GONE AS A CONTROL — this listener cannot answer a POST (#148, desk 2026-12-11).
 
-        Local addition (glassbox): mirrors the bootstrap auth model — bearer token-issue
-        secret — and routes through the standard command router, so the cancellation and
-        its confirmation behave exactly like a channel-native /stop.
+        It used to publish `/stop` for one session on a GET. The fail-open was fixed first
+        (no secret configured -> 503, wrong credential -> 401), but the METHOD was still a
+        GET, and the desk rejected that as a substitution: *bearer-on-GET is a different
+        design, not a silent substitute.*
 
-        FAIL CLOSED. The guard used to be `if secret and not matches(...)`, so a config with
-        neither `token_issue_secret` nor `token` set made the ONLY check a no-op: any GET on
-        this route cancelled a resident's turn with no credential (measured 2026-12-07, and
-        any of the mesh-sealed hosts could do it). A control that stops residents must
-        refuse when it cannot authenticate, not allow.
+        The control has moved to the gateway's own HTTP server, where a method is a method:
 
-        WHY THIS IS STILL A GET (#148). The ticket asks for POST-only with a 405 for GET,
-        and that cannot be built on this listener: the WebUI is served by
-        `websockets.asyncio.server.serve`, whose HTTP path answers GET and aborts anything
-        else — measured on this box as three POSTs (empty body, JSON body, chunked) all
-        returning an empty reply with no status at all. A `405 for GET` would therefore
-        remove the only invocation that can reach the handler, without adding a POST that
-        can. What the attack in the ticket actually needs — a prefetcher, a scanner, a
-        browser address bar, a copied URL — cannot carry an `Authorization` header, so the
-        bearer is the defence that fits this surface. Moving the route onto a real HTTP
-        server is the change that would make POST-only possible; it is not this patch.
+            POST /stop-session      X-Stop-Secret: <secret>   {"channel": .., "chat_id": ..}
+
+        and this route now answers every method with 405 and `Allow: POST`, acting on
+        nothing at all. It stays for one reason: a caller using the old URL is told where
+        the control went instead of getting a 404 that looks like a bug. The alternative —
+        deleting the route — would have made a stale script fail as "not found", which is
+        the same silent substitution in the other direction.
         """
-        secret = self.config.token_issue_secret.strip() or self.config.token.strip()
-        if not secret:
-            return _http_error(
-                503,
-                "stop-session has no control secret configured and will not act without "
-                "one. Set channels.websocket.token_issue_secret (or token) to enable it.",
-            )
-        if not _issue_route_secret_matches(request.headers, secret):
-            return _http_error(401, "Unauthorized")
-        query = _parse_query(request.path)
-        channel = (_query_first(query, "channel") or "").strip()
-        chat_id = (_query_first(query, "chat_id") or "").strip()
-        if not channel or not chat_id or len(channel) > 64 or len(chat_id) > 128:
-            return _http_error(400, "channel and chat_id are required")
-        await self.bus.publish_inbound(
-            InboundMessage(
-                channel=channel,
-                sender_id="glassbox-operator",
-                chat_id=chat_id,
-                content="/stop",
-                metadata={"source": "glassbox"},
-            )
+        return _http_response(
+            (_stop_route.MOVED % "<gateway-host>:<gateway-port>/stop-session").encode("utf-8"),
+            status=405,
+            extra_headers=[("Allow", "POST")],
         )
-        return _http_json_response({"ok": True, "channel": channel, "chat_id": chat_id})
 
     async def _handle_assembled_context_get(self, request: WsRequest, key: str) -> Response:
         """Byte-exact assembled context: the real message array + tool payload."""
