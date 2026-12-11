@@ -578,3 +578,17 @@ def test_a_due_time_a_second_ahead_is_this_pass_s(rig):
     assert len(_deliveries(rig["trig_dir"])) == 1, (
         "an entry due within this pass's second must not wait an hour"
     )
+
+
+def test_the_trigger_store_is_never_written_in_place():
+    """2026-12-11, from dova's census of the 05:00 batch: after 2c4189d fixed
+    the ORDER, the sweep's final save was still a truncate-and-write, so a
+    reader could catch a partial file. The gateway then moved it aside as
+    .corrupt-<ts> and started with no triggers (43 -> 0), and every page
+    already handed over said "trigger not found". Every write to the store
+    must go through the atomic helper; a single in-place write is enough to
+    lose the whole file."""
+    src = SWEEP.read_text()
+    assert src.count('open(trig_path, "w")') == 0, (
+        "an in-place write to triggers.json remains: a reader can see a partial store"
+    )
