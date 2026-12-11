@@ -1505,3 +1505,33 @@ def test_a_requeued_delivery_keeps_both_texts(tmp_path: Path) -> None:
     assert record["error"] == "final: provider died"
     assert record["last_error"] == "transient: channel closed"
     assert record["attempts"] == 1
+
+
+def test_attempt_error_is_the_correct_name_for_last_error(tmp_path: Path) -> None:
+    """#1091: `last_error` is an attempt text, not an error. Both keys are
+    written with the same value so a reader that reads either gets the same
+    story; `last_error` is the deprecated alias until a release has passed."""
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(name="t", channel="websocket", chat_id="c", session_key="websocket:c")
+    delivery = store.enqueue(trigger.id, "page")
+
+    assert store.retry_delivery(delivery, "transient: channel closed") is True
+    store.write_delivery_run_record(delivery, trigger=trigger, status="error", error="final")
+
+    record = _read_run_record(store, delivery.id)
+    assert record["attempt_error"] == "transient: channel closed"
+    assert record["last_error"] == record["attempt_error"]
+
+
+def test_a_first_attempt_failure_says_never_requeued_in_the_new_key_too(tmp_path: Path) -> None:
+    """`attempt_error: null` is a value — "never re-queued" — on the row that
+    would otherwise say nothing (#1088/#1091)."""
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(name="t", channel="websocket", chat_id="c", session_key="websocket:c")
+    delivery = store.enqueue(trigger.id, "page")
+
+    store.write_delivery_run_record(delivery, trigger=trigger, status="error", error="boom")
+
+    record = _read_run_record(store, delivery.id)
+    assert record["attempt_error"] is None
+    assert record["last_error"] is None

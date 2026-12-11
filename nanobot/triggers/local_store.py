@@ -434,6 +434,8 @@ class LocalTriggerStore:
         - ``last_error``: the text stored on the delivery when it was last
           RE-QUEUED (the attempt path). The key is always present; ``null``
           means the delivery was never re-queued — never "not recorded".
+          **Deprecated alias of ``attempt_error``** (#1091): same value, both
+          keys written, until the readers have moved.
         """
         if trigger is None:
             trigger = self.get(delivery.trigger_id)
@@ -649,9 +651,15 @@ def _delivery_run_record(
     # and never an absence (#1088, 2026-12-11: seven rows that failed together
     # carried `error: "trigger not found"` and `last_error: null`, and nothing
     # in the record said the second meant "never re-queued").
+    #
+    # `attempt_error` is the correct name for what `last_error` holds (#1091):
+    # the text stored when the page was last RE-QUEUED. Both keys are written,
+    # same value, until the readers have moved; `last_error` is the deprecated
+    # alias and is removed only after a release.
     record["last_error"] = (
         _run_record_text(delivery.last_error) if delivery.last_error else None
     )
+    record["attempt_error"] = record["last_error"]
     if trigger is not None:
         record.update(
             {
