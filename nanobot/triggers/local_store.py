@@ -424,6 +424,16 @@ class LocalTriggerStore:
         - ``attempts``: how many times the page was RE-QUEUED after a failure or
           a stranded requeue — the retry counter and its ceiling — never the
           count of dispatches.
+
+        The TWO error fields are not interchangeable either (#1088, 2026-12-11):
+
+        - ``error``: the outcome of the FINAL attempt — why this page ended as it
+          did. Written on every non-ok terminal status; when the caller supplies
+          no text the status itself is written, so a failed row can never read
+          as "no cause".
+        - ``last_error``: the text stored on the delivery when it was last
+          RE-QUEUED (the attempt path). The key is always present; ``null``
+          means the delivery was never re-queued — never "not recorded".
         """
         if trigger is None:
             trigger = self.get(delivery.trigger_id)
@@ -431,6 +441,10 @@ class LocalTriggerStore:
         record["status"] = status
         if error:
             record["error"] = _run_record_text(error)
+        elif status not in ("ok", "queued", "processing"):
+            # No text supplied: the status IS the classification. A null here
+            # would read as "no cause" on a row that failed (#1088).
+            record["error"] = status
         if response is not None:
             record["response"] = _run_record_text(response)
         if extra:
@@ -631,8 +645,13 @@ def _delivery_run_record(
         "created_at_ms": delivery.created_at_ms,
         "attempts": delivery.attempts,
     }
-    if delivery.last_error:
-        record["last_error"] = _run_record_text(delivery.last_error)
+    # Both error keys are always present so that "no prior attempt" is a value
+    # and never an absence (#1088, 2026-12-11: seven rows that failed together
+    # carried `error: "trigger not found"` and `last_error: null`, and nothing
+    # in the record said the second meant "never re-queued").
+    record["last_error"] = (
+        _run_record_text(delivery.last_error) if delivery.last_error else None
+    )
     if trigger is not None:
         record.update(
             {

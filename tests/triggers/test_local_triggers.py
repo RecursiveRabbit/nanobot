@@ -1455,3 +1455,53 @@ def test_the_observer_reports_held_not_held_stale_and_unknown(tmp_path: Path) ->
     none = run()
     assert none["runner_owner"]["reason"] == "no artifact"
     assert none["processing"][0]["verdict"] == "UNKNOWN"
+
+
+def test_a_failed_first_attempt_names_its_cause_and_says_it_never_requeued(tmp_path: Path) -> None:
+    """#1088, 2026-12-11. `error` is the final outcome; `last_error` is the
+    attempt path. A row that failed on its first attempt carries the cause AND
+    an explicit null, so a reader can tell "never re-queued" from "not recorded"
+    — the six rows of the 05:00 batch that said neither."""
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(name="t", channel="websocket", chat_id="c", session_key="websocket:c")
+    delivery = store.enqueue(trigger.id, "page")
+
+    store.write_delivery_run_record(
+        delivery, trigger=trigger, status="error", error="trigger not found"
+    )
+
+    record = _read_run_record(store, delivery.id)
+    assert record["error"] == "trigger not found"
+    assert "last_error" in record
+    assert record["last_error"] is None
+
+
+def test_an_error_status_with_no_text_names_the_status(tmp_path: Path) -> None:
+    """A failed row with no supplied text must still name a reason; a null
+    `error` on a failed row reads as "no cause" (#1088)."""
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(name="t", channel="websocket", chat_id="c", session_key="websocket:c")
+    delivery = store.enqueue(trigger.id, "page")
+
+    store.write_delivery_run_record(delivery, trigger=trigger, status="stale-skipped")
+
+    record = _read_run_record(store, delivery.id)
+    assert record["error"] == "stale-skipped"
+
+
+def test_a_requeued_delivery_keeps_both_texts(tmp_path: Path) -> None:
+    """The two fields can differ and both are true: `last_error` is what the
+    re-queue wrote, `error` is how the final attempt ended."""
+    store = LocalTriggerStore(tmp_path)
+    trigger = store.create(name="t", channel="websocket", chat_id="c", session_key="websocket:c")
+    delivery = store.enqueue(trigger.id, "page")
+
+    assert store.retry_delivery(delivery, "transient: channel closed") is True
+    store.write_delivery_run_record(
+        delivery, trigger=trigger, status="error", error="final: provider died"
+    )
+
+    record = _read_run_record(store, delivery.id)
+    assert record["error"] == "final: provider died"
+    assert record["last_error"] == "transient: channel closed"
+    assert record["attempts"] == 1
