@@ -512,3 +512,47 @@ def test_busy_gate_yields_to_a_dead_turn(rig):
     ds = _deliveries(rig["trig_dir"])
     assert len(ds) == 1, "a dead turn must not hold the fold shut"
     assert "busy gate overridden: dead-turn" in _sweep_log(rig)
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-11: the trigger row must be on disk before the page that names it.
+#
+# At 05:00 the runner claimed pages while the sweep was still enqueuing, and
+# dropped eight of fourteen with "Trigger: dropped delivery ... trigger not
+# found": the page was claimable the millisecond it landed in inbox/, but
+# triggers.json was written once, after the whole loop. Six residents folded
+# only on the 06:10 beat's redelivery; two reached the context gate instead.
+# The race needs a live runner claiming within milliseconds, so these rows
+# assert the ORDER and the ATOMICITY in the script rather than replaying it.
+# Mutation: delete a _flush_trigger_store() call, or make the publish a plain
+# json.dump instead of temp+rename, and one of these goes red.
+# ---------------------------------------------------------------------------
+
+def test_the_trigger_row_is_published_before_its_page():
+    src = SWEEP.read_text()
+    starts = [i for i in range(len(src))
+              if src.startswith("_ensure_trigger(tid, key, channel, chat_id)", i)
+              and not src[max(0, i - 4):i].endswith("def ")]
+    assert len(starts) == 2, (
+        f"expected the enqueue and the redeliver call sites, found {len(starts)}"
+    )
+    for i_ensure in starts:
+        i_flush = src.find("_flush_trigger_store()", i_ensure)
+        i_page = src.find("-{did}.json", i_ensure)
+        assert i_page != -1, "no inbox page write after _ensure_trigger"
+        assert i_flush != -1, "no _flush_trigger_store() call after _ensure_trigger"
+        assert i_flush < i_page, (
+            "the runner can claim a page whose trigger row is not on disk yet"
+        )
+
+
+def test_the_trigger_store_publish_is_atomic():
+    src = SWEEP.read_text()
+    i_def = src.find("def _flush_trigger_store():")
+    assert i_def != -1, "the publish helper is gone"
+    i_next = src.find("\ndef _branch_and_content(", i_def)
+    body = src[i_def:i_next]
+    assert "os.replace(" in body, (
+        "a plain dump lets the runner read a half-written store and drop the page"
+    )
+    assert ".tmp-" in body, "no temp+rename: the publish is not atomic"
