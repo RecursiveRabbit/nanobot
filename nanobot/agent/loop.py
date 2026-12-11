@@ -1745,10 +1745,10 @@ class AgentLoop:
     async def _refuse_disabled_session(self, msg: InboundMessage, session_key: str) -> bool:
         """Refuse EVERY turn for a session an operator has disabled (#146).
 
-        The desk's requirement is durability, so the flag is state: `disabled` lives on the
-        session record, which the store persists and reloads, and this reads it from the
-        store at admission. That is why the refusal survives a restart — there is nothing
-        in memory for a restart to lose.
+        The desk's requirement is durability, so the flag is state on disk — a marker file
+        stat'ed at admission (session/disable.py) — and not a field anywhere in memory.
+        That is why the refusal survives a restart and why it takes effect on a RUNNING
+        gateway in the same second it is written.
 
         Checked HERE, before dispatch, because here is where every turn path converges: a
         channel message, a cron turn, an automation turn and a local trigger all pass this
