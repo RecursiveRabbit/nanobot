@@ -556,3 +556,25 @@ def test_the_trigger_store_publish_is_atomic():
         "a plain dump lets the runner read a half-written store and drop the page"
     )
     assert ".tmp-" in body, "no temp+rename: the publish is not atomic"
+
+
+def test_a_due_time_a_second_ahead_is_this_pass_s(rig):
+    """2026-12-11: the beat stamps next_attempt_at one hour from its own start
+    (06:10:01.99) and cron fires at :10:01, so the entry came due 0.99 s after
+    the pass that was meant to judge it and was skipped — 8 tracked, 0 actions,
+    at 07:10. A due time a couple of seconds ahead is this pass's business."""
+    path = _write_session(rig["sess_dir"], KEY)
+    _age(path)
+    now = time.time()
+    (rig["state_dir"] / "retry.json").write_text(json.dumps({KEY: {
+        "next_attempt_at": now + 2,
+        "attempts": 0,
+        "reason": "delivered",
+        "first_at": now - 3600,
+        "anchor": {"bytes": path.stat().st_size, "archived": 0, "goodnight": ""},
+    }}))
+    r = rig["run"](retry=True)
+    assert r.returncode == 0, r.stderr
+    assert len(_deliveries(rig["trig_dir"])) == 1, (
+        "an entry due within this pass's second must not wait an hour"
+    )
