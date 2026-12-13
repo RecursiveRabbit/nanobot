@@ -846,6 +846,95 @@ async def test_send_delta_stream_end_splits_oversized_reply(monkeypatch) -> None
 
 
 @pytest.mark.asyncio
+async def test_send_delta_initial_send_is_chunked_when_first_delta_exceeds_limit(
+    monkeypatch,
+) -> None:
+    """The FIRST send must already be chunked (#1132).
+
+    The test above starts at MAX_MESSAGE_LEN - 100, one hundred characters
+    short of the boundary it is meant to guard: the initial send stays under
+    the limit there, so the defect could not appear. Here the first delta is
+    itself over the limit, which is the case that failed in production on
+    2026-12-12 15:19:05 — Discord answered 400 BASE_TYPE_MAX_LENGTH on
+    `content`, and the manager retried the same unchanged payload twice more.
+    """
+    owner = DiscordChannel(DiscordConfig(enabled=True, allow_from=["*"]), MessageBus())
+    client = _FakeDiscordClient(owner, intents=None)
+    owner._client = client
+    owner._running = True
+    target = _FakeChannel(channel_id=123)
+    client.channels[123] = target
+
+    full_text = "a" * (MAX_MESSAGE_LEN + 500)
+    chunks = DiscordBotClient._build_chunks(full_text, [], False)
+    assert len(chunks) == 2
+
+    times = iter([1.0, 3.0, 5.0])
+    monkeypatch.setattr("nanobot.channels.discord.runtime.time.monotonic", lambda: next(times, 5.0))
+
+    await owner.send_delta("123", full_text, stream_id="s1")
+
+    # Nothing longer than the limit ever reaches Discord, and the first send
+    # carries chunk 0 rather than the whole over-length buffer.
+    assert target.sent_payloads == [{"content": chunks[0]}]
+    assert all(len(p["content"]) <= MAX_MESSAGE_LEN for p in target.sent_payloads)
+
+    await owner.send_delta("123", "", stream_id="s1", stream_end=True)
+
+    # Overflow is flushed after the final edit, in order, and the whole text
+    # is preserved across the chunks.
+    assert [p["content"] for p in target.sent_payloads] == [chunks[0], chunks[1]]
+    assert "".join(p["content"] for p in target.sent_payloads) == full_text
+    assert target.sent_messages[0].edits == [{"content": chunks[0]}]
+    assert owner._stream_bufs == {}
+
+
+@pytest.mark.asyncio
+async def test_send_delta_initial_send_unchanged_under_limit(monkeypatch) -> None:
+    """Control for #1132: a reply inside the limit still goes as ONE message,
+    unedited until finalize and with no overflow follow-up."""
+    owner = DiscordChannel(DiscordConfig(enabled=True, allow_from=["*"]), MessageBus())
+    client = _FakeDiscordClient(owner, intents=None)
+    owner._client = client
+    owner._running = True
+    target = _FakeChannel(channel_id=123)
+    client.channels[123] = target
+
+    times = iter([1.0, 3.0, 5.0])
+    monkeypatch.setattr("nanobot.channels.discord.runtime.time.monotonic", lambda: next(times, 5.0))
+
+    await owner.send_delta("123", "short reply", stream_id="s1")
+    await owner.send_delta("123", "", stream_id="s1", stream_end=True)
+
+    assert target.sent_payloads == [{"content": "short reply"}]
+    assert target.sent_messages[0].edits == [{"content": "short reply"}]
+    assert owner._stream_bufs == {}
+
+
+def test_should_retry_send_error_refuses_a_deterministic_400() -> None:
+    """A rejected payload must not be retried (#1132).
+
+    400 BASE_TYPE_MAX_LENGTH cannot succeed on replay; 429 and 5xx can.
+    """
+
+    class _StatusError(Exception):
+        def __init__(self, status: int) -> None:
+            super().__init__(f"HTTP {status}")
+            self.status = status
+
+    channel = DiscordChannel(DiscordConfig(enabled=True, allow_from=["*"]), MessageBus())
+
+    assert channel.should_retry_send_error(_StatusError(400)) is False
+    assert channel.should_retry_send_error(_StatusError(403)) is False
+    assert channel.should_retry_send_error(_StatusError(404)) is False
+    assert channel.should_retry_send_error(_StatusError(413)) is False
+    assert channel.should_retry_send_error(_StatusError(429)) is True
+    assert channel.should_retry_send_error(_StatusError(503)) is True
+    # No status attribute at all (transport faults) stays retryable.
+    assert channel.should_retry_send_error(RuntimeError("boom")) is True
+
+
+@pytest.mark.asyncio
 async def test_send_delta_initial_send_retry_recovers_orphan(monkeypatch) -> None:
     """Discord accepted the initial send but the client saw a timeout. The
     manager retries the same delta; the retry must adopt the orphaned

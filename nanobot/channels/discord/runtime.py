@@ -457,6 +457,23 @@ class DiscordChannel(BaseChannel):
     display_name = "Discord"
     _STREAM_EDIT_INTERVAL = 0.8
 
+    def should_retry_send_error(self, error: Exception) -> bool:
+        """A rejected payload does not become acceptable by repeating it.
+
+        Discord answers an over-length or otherwise invalid payload with a
+        deterministic 400 (BASE_TYPE_MAX_LENGTH on `content`, 50035 Invalid
+        Form Body). Retrying the same unchanged request turned one bad payload
+        into a three-attempt delivery failure with no new information (#1132,
+        measured 2026-12-12 15:19:05 / 15:19:08 / 15:19:23).
+
+        Rate limits and server faults stay retryable — they resolve without the
+        payload changing. Every other 4xx cannot succeed on replay.
+        """
+        status = getattr(error, "status", None)
+        if isinstance(status, int):
+            return status == 429 or status >= 500
+        return True
+
     @classmethod
     def default_config(cls) -> dict[str, Any]:
         return DiscordConfig().model_dump(by_alias=True)
@@ -684,7 +701,15 @@ class DiscordChannel(BaseChannel):
             # accepted it. Adopt the orphaned message instead of sending a
             # duplicate copy; when recovery finds nothing the message truly
             # never landed and the resend below is correct.
-            recovered = await self._recover_uncertain_initial(target, buf.text)
+            #
+            # Compare against chunk 0, because chunk 0 is what the initial
+            # send now puts on the wire (#1132). Comparing the whole buffer
+            # would never match an over-length reply and the retry would
+            # double-deliver it.
+            sent_chunks = DiscordBotClient._build_chunks(buf.text, [], False)
+            recovered = await self._recover_uncertain_initial(
+                target, sent_chunks[0] if sent_chunks else buf.text
+            )
             if recovered is not None:
                 buf.message = recovered
                 buf.last_edit = now
@@ -701,14 +726,34 @@ class DiscordChannel(BaseChannel):
             return
 
         if buf.message is None:
+            # Discord rejects content longer than MAX_MESSAGE_LEN with a
+            # deterministic 400 (BASE_TYPE_MAX_LENGTH on `content`, code
+            # 50035). Sending buf.text whole therefore failed at the door for
+            # any reply whose FIRST delta already exceeded the limit, and the
+            # manager retried the same unchanged payload three times
+            # (#1132, measured 2026-12-12 15:19:05/08/23). Send chunk 0 as the
+            # streamed message and let _finalize_stream flush the overflow in
+            # order — the same contract the edit and finalize paths already
+            # use — so every send is within the limit.
+            chunks = DiscordBotClient._build_chunks(buf.text, [], False)
+            if not chunks:
+                return
             try:
-                buf.message = await target.send(content=buf.text)
+                buf.message = await target.send(content=chunks[0])
                 buf.last_edit = now
                 buf.inflight_delta = None
             except Exception as e:
                 # Discord may hold a message the client never saw accepted.
                 buf.initial_uncertain = True
-                self.logger.warning("stream initial send failed (Discord may hold it): {}", e)
+                self.logger.warning(
+                    "stream initial send failed (Discord may hold it): {} — "
+                    "measured {} chars in {} chunk(s), stream_id={}, chat={}",
+                    e,
+                    len(buf.text),
+                    len(chunks),
+                    buf.stream_id,
+                    chat_id,
+                )
                 raise
             return
 
