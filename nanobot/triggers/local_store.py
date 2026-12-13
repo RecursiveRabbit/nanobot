@@ -45,6 +45,12 @@ class TriggerDisabledError(TriggerStoreError):
 class LocalTriggerStore:
     """Persistent local triggers for one workspace."""
 
+    # #1087: how many reads before a store is called corrupt, and how long to wait
+    # between them. Bounded on purpose — 3 reads over ~100 ms costs a reader a
+    # tenth of a second; calling it corrupt on the first read costs every trigger.
+    _LOAD_ATTEMPTS = 3
+    _LOAD_RETRY_SLEEP_S = 0.05
+
     def __init__(self, workspace_path: Path):
         self.workspace_path = Path(workspace_path)
         self.root = self.workspace_path / "triggers"
@@ -498,25 +504,46 @@ class LocalTriggerStore:
     def _load_triggers_unlocked(self) -> list[LocalTrigger]:
         if not self.store_path.exists():
             return []
-        try:
-            data = json.loads(self.store_path.read_text(encoding="utf-8"))
-            store_data = cast(dict[str, Any], data)
-            raw_triggers = cast(list[Any], store_data.get("triggers", []))
-            return [
-                LocalTrigger.from_dict(cast(dict[str, Any], raw))
-                for raw in raw_triggers
-                if isinstance(raw, dict)
-            ]
-        except Exception as exc:
-            backup = self.store_path.with_suffix(
-                self.store_path.suffix + f".corrupt-{int(time.time())}"
-            )
-            with suppress(OSError):
-                os.replace(self.store_path, backup)
-            raise TriggerStoreError(
-                f"trigger store at {self.store_path} could not be loaded and was preserved "
-                "as a .corrupt-<ts> backup"
-            ) from exc
+        # A FIRST parse failure is not evidence of corruption (#1087). The sweep
+        # writes with temp+os.replace (4a2ccc6), but an older writer truncated in
+        # place and any reader can still land inside a replace it does not share
+        # atomicity with. On 2026-12-11 05:00:01 one such read lost every trigger
+        # (43 -> 0) and the loader called it corruption on the first try.
+        # Retry a few times, a few tens of milliseconds apart, and SAY which
+        # attempt won. Only when every read fails is the file moved aside.
+        last_exc: Exception | None = None
+        for attempt in range(1, self._LOAD_ATTEMPTS + 1):
+            try:
+                data = json.loads(self.store_path.read_text(encoding="utf-8"))
+                store_data = cast(dict[str, Any], data)
+                raw_triggers = cast(list[Any], store_data.get("triggers", []))
+                triggers = [
+                    LocalTrigger.from_dict(cast(dict[str, Any], raw))
+                    for raw in raw_triggers
+                    if isinstance(raw, dict)
+                ]
+                if attempt > 1:
+                    logger.warning(
+                        "Trigger store: loaded on attempt {}/{} after {} failed read(s) — "
+                        "the first read was not corruption",
+                        attempt,
+                        self._LOAD_ATTEMPTS,
+                        attempt - 1,
+                    )
+                return triggers
+            except Exception as exc:  # noqa: BLE001 — any read/parse failure is retried
+                last_exc = exc
+                if attempt < self._LOAD_ATTEMPTS:
+                    time.sleep(self._LOAD_RETRY_SLEEP_S)
+        backup = self.store_path.with_suffix(
+            self.store_path.suffix + f".corrupt-{int(time.time())}"
+        )
+        with suppress(OSError):
+            os.replace(self.store_path, backup)
+        raise TriggerStoreError(
+            f"trigger store at {self.store_path} could not be loaded after "
+            f"{self._LOAD_ATTEMPTS} reads and was preserved as a .corrupt-<ts> backup"
+        ) from last_exc
 
     def _save_triggers_unlocked(self, triggers: list[LocalTrigger]) -> None:
         payload = {
