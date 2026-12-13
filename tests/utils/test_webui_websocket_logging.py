@@ -7,8 +7,13 @@ import logging
 from websockets.exceptions import InvalidMessage
 
 from nanobot.webui.websocket_logging import (
+    DOUBLE_CLOSE_MESSAGE,
     OPENING_HANDSHAKE_FAILED_MESSAGE,
+    UNEXPECTED_INTERNAL_ERROR_MESSAGE,
+    WEBSOCKET_DEBUG_ENV,
+    WebSocketDoubleCloseFilter,
     WebSocketHandshakeNoiseFilter,
+    websockets_server_logger,
 )
 
 
@@ -58,3 +63,70 @@ def test_websocket_handshake_noise_filter_keeps_real_errors() -> None:
 
     assert filter_.filter(_log_record(OPENING_HANDSHAKE_FAILED_MESSAGE, RuntimeError("boom")))
     assert filter_.filter(_log_record("connection handler failed", BrokenPipeError()))
+
+
+def test_double_close_becomes_one_info_sentence(monkeypatch) -> None:
+    monkeypatch.delenv(WEBSOCKET_DEBUG_ENV, raising=False)
+    record = _log_record(
+        UNEXPECTED_INTERNAL_ERROR_MESSAGE,
+        AssertionError("assert not self.eof_sent"),
+    )
+
+    assert WebSocketDoubleCloseFilter().filter(record)
+    assert record.levelno == logging.INFO
+    assert record.levelname == "INFO"
+    assert record.getMessage() == DOUBLE_CLOSE_MESSAGE
+    assert record.exc_info is None
+    assert record.exc_text is None
+
+
+def test_double_close_debug_keeps_the_traceback(monkeypatch) -> None:
+    monkeypatch.setenv(WEBSOCKET_DEBUG_ENV, "1")
+    record = _log_record(
+        UNEXPECTED_INTERNAL_ERROR_MESSAGE,
+        AssertionError("assert not self.eof_sent"),
+    )
+
+    assert WebSocketDoubleCloseFilter().filter(record)
+    assert record.levelno == logging.ERROR
+    assert record.getMessage() == UNEXPECTED_INTERNAL_ERROR_MESSAGE
+    assert record.exc_info is not None
+
+
+def test_double_close_filter_preserves_other_errors(monkeypatch) -> None:
+    monkeypatch.delenv(WEBSOCKET_DEBUG_ENV, raising=False)
+    other_assertion = _log_record(
+        UNEXPECTED_INTERNAL_ERROR_MESSAGE,
+        AssertionError("assert self.eof_sent"),
+    )
+    other_message = _log_record(
+        OPENING_HANDSHAKE_FAILED_MESSAGE,
+        AssertionError("assert not self.eof_sent"),
+    )
+
+    filter_ = WebSocketDoubleCloseFilter()
+    assert filter_.filter(other_assertion)
+    assert filter_.filter(other_message)
+    assert other_assertion.levelno == logging.ERROR
+    assert other_assertion.exc_info is not None
+    assert other_message.levelno == logging.ERROR
+    assert other_message.exc_info is not None
+
+
+def test_double_close_filter_handles_wrapped_assertion(monkeypatch) -> None:
+    monkeypatch.delenv(WEBSOCKET_DEBUG_ENV, raising=False)
+    wrapped = RuntimeError("wrapped")
+    wrapped.__cause__ = AssertionError("assert not self.eof_sent")
+    record = _log_record(UNEXPECTED_INTERNAL_ERROR_MESSAGE, wrapped)
+
+    assert WebSocketDoubleCloseFilter().filter(record)
+    assert record.getMessage() == DOUBLE_CLOSE_MESSAGE
+    assert record.exc_info is None
+
+
+def test_websockets_server_logger_installs_double_close_filter_once() -> None:
+    websockets_server_logger()
+    websockets_server_logger()
+
+    filters = logging.getLogger("websockets.server").filters
+    assert sum(isinstance(f, WebSocketDoubleCloseFilter) for f in filters) == 1
