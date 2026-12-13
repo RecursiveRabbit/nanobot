@@ -223,6 +223,20 @@ class Tool(ABC):
         """Return optional per-turn prompt context owned by this tool."""
         return None
 
+    def schema_rejection_hint(
+        self, params: dict[str, Any], errors: list[str]
+    ) -> str | None:
+        """Optional teaching text appended to a schema-rejection message.
+
+        Consulted ONLY after validation has already failed, so a valid call is unaffected and
+        nothing here can accept a wrong shape. Returning ``None`` (the default) leaves the
+        message exactly as it was, which keeps every tool that does not opt in byte-identical.
+
+        A tool should use this to show the caller a usable correction rather than a
+        diagnosis: a compact summary of what arrived, and one minimal valid example.
+        """
+        return None
+
     @abstractmethod
     async def execute(self, **kwargs: Any) -> Any:
         """Run the tool; return content, or ``ToolResult.error(...)`` for failures."""
