@@ -179,9 +179,13 @@ class ToolRegistry:
         cast_params = tool.cast_params(cast(dict[str, Any], params))
         errors = tool.validate_params(cast_params)
         if errors:
-            return tool, cast_params, (
-                ToolResult.error(f"Error: Invalid parameters for tool '{name}': " + "; ".join(errors))
-            )
+            message = f"Error: Invalid parameters for tool '{name}': " + "; ".join(errors)
+            # A tool may append a usable correction to a diagnosis. Only on failure, and only
+            # when it opts in, so no valid call and no other tool's message changes.
+            hint = tool.schema_rejection_hint(cast_params, errors)
+            if hint:
+                message = f"{message}\n{hint}"
+            return tool, cast_params, (ToolResult.error(message))
         return tool, cast_params, None
 
     @classmethod

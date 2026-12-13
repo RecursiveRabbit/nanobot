@@ -8,6 +8,7 @@ from collections import OrderedDict
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 
 @dataclass(slots=True)
@@ -17,6 +18,46 @@ class ReadState:
     limit: int | None
     content_hash: str | None
     can_dedup: bool
+
+
+@dataclass(slots=True)
+class ToolGuidance:
+    """Per-session, per-tool memory that makes a rejected call teachable.
+
+    Two fields and no logic. ``accepted`` is the last payload this session got through for
+    the tool, kept so a caller that repeats a bad envelope can be shown their own working
+    shape instead of a schema prose. ``rejections`` counts schema rejections for this
+    session and is monotonic: a later successful call does not reset it, because the second
+    rejection is the moment the template earns its place and a caller that has already been
+    taught does not need to be un-taught.
+    """
+
+    accepted: Any | None = None
+    rejections: int = 0
+
+
+# Bounded so one session cannot grow this without limit. Eight tools is more than any
+# session has had rejected in one sitting, and the oldest falls out first.
+_MAX_GUIDANCE_TOOLS = 8
+# Long strings are shortened in a template: the point of a template is the SHAPE, and a stale
+# old_text repeated back at full length invites the caller to paste an anchor that no longer
+# matches -- which is the fault this same ticket fixes in apply_patch.
+_MAX_TEMPLATE_STR = 120
+
+
+def _elide(value: Any, depth: int = 0) -> Any:
+    """Copy a payload for use as a template: structure intact, long strings shortened."""
+    if depth > 6:
+        return "..."
+    if isinstance(value, str):
+        return value if len(value) <= _MAX_TEMPLATE_STR else value[:_MAX_TEMPLATE_STR] + "..."
+    if isinstance(value, dict):
+        mapping = cast(dict[str, Any], value)
+        return {k: _elide(v, depth + 1) for k, v in mapping.items()}
+    if isinstance(value, (list, tuple)):
+        items = cast(list[Any] | tuple[Any, ...], value)
+        return [_elide(v, depth + 1) for v in items]
+    return value
 
 
 def _hash_file(p: str) -> str | None:
@@ -34,10 +75,47 @@ class FileStates:
     not leak across sessions sharing this process.
     """
 
-    __slots__ = ("_state",)
+    __slots__ = ("_state", "_tool_guidance")
 
     def __init__(self) -> None:
         self._state: dict[str, ReadState] = {}
+        self._tool_guidance: OrderedDict[str, ToolGuidance] = OrderedDict()
+
+    # --- per-session tool guidance -------------------------------------------------
+    #
+    # This object IS the session boundary: it is created per agent session and handed to
+    # tools as `ToolContext.file_state_store`, and the class docstring above already
+    # promises the property that matters here -- state stays scoped to one session and does
+    # not leak across sessions sharing the process. So a template recovered from here can
+    # never be another session's, by construction rather than by a check.
+
+    def _guidance(self, tool: str) -> ToolGuidance:
+        entry = self._tool_guidance.get(tool)
+        if entry is None:
+            entry = ToolGuidance()
+            self._tool_guidance[tool] = entry
+            while len(self._tool_guidance) > _MAX_GUIDANCE_TOOLS:
+                self._tool_guidance.popitem(last=False)
+        return entry
+
+    def record_accepted_payload(self, tool: str, payload: Any) -> None:
+        """Remember the last payload this session had ACCEPTED for `tool`.
+
+        Called only after the tool's own work succeeded, so "accepted" means the call went
+        through -- not that it merely validated.
+        """
+        self._guidance(tool).accepted = _elide(payload)
+
+    def note_schema_rejection(self, tool: str) -> int:
+        """Count one schema rejection for `tool` in this session; return the running count."""
+        entry = self._guidance(tool)
+        entry.rejections += 1
+        return entry.rejections
+
+    def last_accepted_payload(self, tool: str) -> Any | None:
+        """This session's last accepted payload for `tool`, elided; `None` if none."""
+        entry = self._tool_guidance.get(tool)
+        return None if entry is None else entry.accepted
 
     def record_read(self, path: str | Path, offset: int = 1, limit: int | None = None) -> None:
         """Record that a file was read (called after successful read)."""

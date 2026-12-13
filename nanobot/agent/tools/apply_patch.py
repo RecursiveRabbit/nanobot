@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import difflib
+import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -80,6 +82,59 @@ def _format_summary(summary: _PatchSummary) -> str:
     return f"- {summary.action} {summary.path}{stats}"
 
 
+# A token worth searching a file for: three or more word characters. Shorter than that and the
+# token matches everything, which produces a "nearest lines" list that is really noise.
+_ANCHOR_TOKEN = re.compile(r"[A-Za-z0-9_]{3,}")
+
+
+def _anchor_tokens(text: str, limit: int = 8) -> list[str]:
+    """Distinct 3+ character word tokens in an anchor, in the order they appear."""
+    ordered: list[str] = []
+    for match in _ANCHOR_TOKEN.finditer(text):
+        token = match.group(0)
+        if token not in ordered:
+            ordered.append(token)
+        if len(ordered) >= limit:
+            break
+    return ordered
+
+
+def _anchor_hint(content: str, old_text: str, path: str) -> str:
+    """Say which part of the anchor is not in the file, or where it moved to.
+
+    Only lines that literally contain a token are printed. There is deliberately no fuzzy
+    match and no nearest-guess: a plausible-looking wrong anchor is how a caller edits a line
+    they did not mean, which is worse than being told the text is absent.
+
+    The token is chosen for INFORMATION, not position. A token the file does not contain at
+    all explains the failure outright, so it wins; failing that the LEAST COMMON token is
+    used, because the first word in an anchor is usually a keyword (`return`, `def`, `import`)
+    whose matching lines are noise rather than news.
+    """
+    tokens = _anchor_tokens(old_text)
+    if not tokens:
+        return (
+            "\n  the anchor contains no word of 3+ characters to search for;"
+            " paste an exact run of the file's own text"
+        )
+
+    lines = content.splitlines()
+    counts = {token: sum(1 for line in lines if token in line) for token in tokens}
+
+    for token in tokens:
+        if counts[token] == 0:
+            return f"\n  no line in {path} contains {token!r} -- the anchor is not in this file"
+
+    token = min(tokens, key=lambda t: counts[t])
+    hits = [(number, line) for number, line in enumerate(lines, start=1) if token in line]
+    shown = hits[:3]
+    body = "\n".join(f"    {number}: {line.strip()[:160]}" for number, line in shown)
+    tail = ""
+    if len(hits) > len(shown):
+        tail = f"\n    ... and {len(hits) - len(shown)} more line(s) contain it"
+    return f"\n  nearest line(s) containing {token!r} in {path}:\n{body}{tail}"
+
+
 @tool_parameters(
     tool_parameters_schema(
         edits=ArraySchema(
@@ -131,6 +186,62 @@ class ApplyPatchTool(_FsTool):
             "Set dry_run=true to validate and preview without writing files. "
             "Use edit_file only for small exact replacements on a single file."
         )
+
+    # One minimal valid payload, kept beside the schema so the example cannot drift from the
+    # thing it is an example of.
+    _ENVELOPE_EXAMPLE = (
+        '{"edits": [{"path": "some/file.py", "action": "replace", '
+        '"old_text": "...", "new_text": "..."}]}'
+    )
+
+    def schema_rejection_hint(
+        self, params: dict[str, Any], errors: list[str]
+    ) -> str | None:
+        """Turn the schema's diagnosis into a correction the caller can act on.
+
+        The measured fault this answers was a caller flattening ONE edit to the top level:
+        `{"path": ..., "action": ..., "old_text": ...}` with no `edits` array, which the
+        validator correctly reported as `missing required edits[0].path; unexpected parameter
+        path` -- a sentence that names the key placement but shows no way out of it.
+
+        Side effect, and it is the only reason this is not a pure function: each call counts
+        one schema rejection for this session and, from the SECOND onward, appends the last
+        payload this session had accepted. That memory lives on the per-session
+        `FileStates`, so a template can never come from another session.
+        """
+        lines = ["  received keys: " + (", ".join(sorted(str(k) for k in params)) or "(none)")]
+        edits = params.get("edits")
+        if isinstance(edits, list):
+            edits_list = cast(list[Any], edits)
+            first: Any = edits_list[0] if edits_list else None
+            if isinstance(first, dict):
+                first_map = cast(dict[str, Any], first)
+                inner = ", ".join(sorted(str(k) for k in first_map)) or "(none)"
+                lines.append(f"  edits[0] keys: {inner}")
+            elif first is None:
+                lines.append("  edits: [] -- empty, and at least one edit is required")
+            else:
+                lines.append(f"  edits[0] is {type(first).__name__}, not an object")
+        elif edits is None:
+            lines.append("  edits: absent")
+        else:
+            lines.append(f"  edits is {type(edits).__name__}, not a list")
+
+        lines.append("  each edit is an object and `path` goes INSIDE it, not beside `edits`:")
+        lines.append(f"  {self._ENVELOPE_EXAMPLE}")
+
+        # Session-scoped teaching. `self.name` rather than a literal so a rename cannot
+        # silently split one tool's memory into two.
+        states = self._file_states
+        if states.note_schema_rejection(self.name) >= 2:
+            template = states.last_accepted_payload(self.name)
+            if template is not None:
+                lines.append(
+                    "  this session's last ACCEPTED apply_patch payload, shape only, "
+                    "long strings shortened:"
+                )
+                lines.append("  " + json.dumps(template, ensure_ascii=False)[:800])
+        return "\n".join(lines)
 
     async def execute(
         self,
@@ -233,7 +344,9 @@ class ApplyPatchTool(_FsTool):
 
                     pos = norm_content.find(norm_old)
                     if pos < 0:
-                        raise _PatchError(f"old_text not found in {path}")
+                        raise _PatchError(
+                            f"old_text not found in {path}" + _anchor_hint(norm_content, norm_old, path)
+                        )
                     if norm_content.find(norm_old, pos + 1) >= 0:
                         raise _PatchError(f"old_text appears multiple times in {path}")
 
@@ -283,6 +396,11 @@ class ApplyPatchTool(_FsTool):
 
             for path in writes:
                 self._file_states.record_write(path)
+            # Accepted means applied: recorded here rather than at validation time, so a
+            # dry_run that validated but changed nothing does not become a template.
+            self._file_states.record_accepted_payload(
+                self.name, {"edits": edits, "dry_run": dry_run}
+            )
             return "Patch applied:\n" + "\n".join(
                 _format_summary(summary) for summary in summaries
             )
