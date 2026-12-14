@@ -122,3 +122,16 @@ def test_a_held_name_never_comes_back(tmp_path: Path) -> None:
     manager.save(manager.get_or_create("websocket:a"))
     name = _handle_name(manager, "websocket:a")
     assert name and name != "kevu"
+
+
+def test_the_first_candidate_kevu_is_refused_and_the_third_name_taken(tmp_path: Path) -> None:
+    """The exact 2026-12-14 shape: the generator's walk starts at `kevu`, then
+    `peti`. With both held (pod current), the allocator must refuse both and take
+    the third candidate — `besa` (measured on the live census, revision 2)."""
+    manager = SessionManager(tmp_path)
+    _seed(manager, {
+        "kevu": {"state": "current", "shore": "both"},
+        "peti": {"state": "current", "shore": "both"},
+    })
+    manager.save(manager.get_or_create("websocket:probe"))
+    assert _handle_name(manager, "websocket:probe") == "besa"
