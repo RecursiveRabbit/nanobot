@@ -79,20 +79,26 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def reserve(
+def reserve_checked(
     path: Path,
     name: str,
-    *,
     session_key: str | None = None,
+    *,
     source: str = "allocator",
     state: str = "reserved",
     shore: str | None = None,
-) -> bool:
-    """Atomically add `name` to the census. True = this call took it, False = held.
+) -> dict[str, Any]:
+    """The canonical reservation, with the door contract (#1190).
 
-    The lock is an fcntl flock on a sibling lock file, held across read, check,
-    bump and atomic replace — so two concurrent callers cannot both take a name.
-    CensusUnavailable propagates: the caller must not allocate.
+    Returns:
+      {"reserved": True,  "created": True,  "revision": n, "entry": {...}}
+          this call inserted the name and bumped the revision;
+      {"reserved": True,  "created": False, "revision": n, "entry": {...}}
+          the same session_key already holds it — an idempotent retry, no bump;
+      {"reserved": False, "created": False, "revision": n, "entry": {...}}
+          another bearer holds the name; entry/revision are the held record.
+
+    CensusUnavailable propagates: a caller must not fall back to a local guess.
     """
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -102,34 +108,67 @@ def reserve(
         try:
             census = load(p)
             key = normalize(name)
-            if key in held_names(census):
-                return False
-            census["names"][key] = {
+            revision = int(census.get("revision") or 0)
+            entry = census["names"].get(key)
+            if entry is not None:
+                same = bool(session_key) and entry.get("session_key") == session_key
+                return {
+                    "reserved": same,
+                    "created": False,
+                    "revision": revision,
+                    "entry": entry,
+                }
+            entry = {
                 "state": state,
                 "shore": shore,
                 "source": source,
                 "session_key": session_key,
                 "at": _now(),
             }
-            census["revision"] = int(census.get("revision") or 0) + 1
+            census["names"][key] = entry
+            census["revision"] = revision + 1
             census["updated_at"] = _now()
-            fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=p.name + ".", suffix=".tmp")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(census, fh, indent=1, sort_keys=True)
-                    fh.write("\n")
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp, p)
-            except BaseException:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                raise
-            return True
+            _atomic_write(p, census)
+            return {
+                "reserved": True,
+                "created": True,
+                "revision": census["revision"],
+                "entry": entry,
+            }
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_write(p: Path, doc: dict[str, Any]) -> None:
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=p.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def reserve(
+    path: Path,
+    name: str,
+    *,
+    session_key: str | None = None,
+    source: str = "allocator",
+    state: str = "reserved",
+    shore: str | None = None,
+) -> bool:
+    """Bool form used by the allocator: True = this call created the reservation."""
+    return reserve_checked(
+        path, name, session_key, source=source, state=state, shore=shore
+    )["created"]
 
 
 def write_snapshot(path: Path, names: dict[str, dict[str, Any]], *,

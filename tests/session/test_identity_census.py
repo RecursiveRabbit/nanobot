@@ -18,6 +18,8 @@ Acceptance asked by the ticket, as rows here:
 from __future__ import annotations
 
 import json
+
+import pytest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -135,3 +137,64 @@ def test_the_first_candidate_kevu_is_refused_and_the_third_name_taken(tmp_path: 
     })
     manager.save(manager.get_or_create("websocket:probe"))
     assert _handle_name(manager, "websocket:probe") == "besa"
+
+
+def test_the_door_contract_retry_same_bearer_is_idempotent(tmp_path: Path) -> None:
+    """reserve_checked: same name + same session_key on retry is reserved True,
+    created False, and does NOT bump the revision twice."""
+    manager = SessionManager(tmp_path)
+    path = _census_file(manager)
+    _seed(manager, {})
+
+    first = ic.reserve_checked(path, "kevu", "websocket:pod-1")
+    assert first["reserved"] is True and first["created"] is True
+    rev = first["revision"]
+
+    retry = ic.reserve_checked(path, "kevu", "websocket:pod-1")
+    assert retry["reserved"] is True
+    assert retry["created"] is False
+    assert retry["revision"] == rev
+    assert json.loads(path.read_text())["revision"] == rev
+
+
+def test_the_door_contract_other_bearer_is_refused_with_the_held_entry_and_revision(tmp_path: Path) -> None:
+    """same name + any other bearer -> reserved False, with the held entry and
+    revision returned (the door passes them back; it does not leak a decision)."""
+    manager = SessionManager(tmp_path)
+    path = _census_file(manager)
+    _seed(manager, {})
+
+    first = ic.reserve_checked(path, "kevu", "websocket:pod-1")
+    other = ic.reserve_checked(path, "kevu", "websocket:native-x")
+    assert other["reserved"] is False
+    assert other["created"] is False
+    assert other["revision"] == first["revision"]
+    assert other["entry"]["session_key"] == "websocket:pod-1"
+
+
+def test_cross_shore_concurrency_native_and_pod_attempting_one_name(tmp_path: Path) -> None:
+    """Native local and the pod HTTP door both call reserve_checked for one name:
+    exactly one created, one revision bump, the loser gets the held entry."""
+    manager = SessionManager(tmp_path)
+    path = _census_file(manager)
+    _seed(manager, {})
+
+    keys = ["websocket:pod-1", "websocket:native-1"] * 4
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda k: ic.reserve_checked(path, "kevu", k), keys))
+
+    created = [r for r in results if r["created"]]
+    assert len(created) == 1
+    assert json.loads(path.read_text())["revision"] == 2
+    assert all(r["entry"]["session_key"] == created[0]["entry"]["session_key"] for r in results)
+
+
+def test_the_door_down_control_raises_census_unavailable(tmp_path: Path) -> None:
+    """Network/auth/store failure leaves the caller nowhere to fall back to:
+    reserve_checked raises CensusUnavailable when the census cannot be read."""
+    manager = SessionManager(tmp_path)
+    path = _census_file(manager)
+    if path.exists():
+        path.unlink()
+    with pytest.raises(ic.CensusUnavailable):
+        ic.reserve_checked(path, "kevu", "websocket:pod-1")
