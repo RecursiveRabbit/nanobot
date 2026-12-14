@@ -133,7 +133,8 @@ def reserve(
 
 
 def write_snapshot(path: Path, names: dict[str, dict[str, Any]], *,
-                   sources: dict[str, Any] | None = None) -> dict[str, Any]:
+                   sources: dict[str, Any] | None = None,
+                   extra: dict[str, Any] | None = None) -> dict[str, Any]:
     """Write a whole census snapshot (builder use). Bumps revision atomically."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -152,6 +153,8 @@ def write_snapshot(path: Path, names: dict[str, dict[str, Any]], *,
                 "sources": sources or {},
                 "names": {normalize(k): v for k, v in names.items()},
             }
+            if extra:
+                doc.update(extra)
             fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=p.name + ".", suffix=".tmp")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
