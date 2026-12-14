@@ -17,6 +17,12 @@ logger = logging.getLogger(__name__)
 
 SESSION_HANDLE_METADATA_KEY = "session_handle"
 _DELIVERY_ONLY_METADATA_KEY = "_delivery_only"
+#: #1190: when a shore has no local census it reserves names through the canonical
+#: door instead (POST /identity/reserve on the TheMachine wake door). Absent env =
+#: the local census path, unchanged.
+IDENTITY_DOOR_ENV = "NANOBOT_IDENTITY_CENSUS_DOOR"
+IDENTITY_DOOR_KEY_ENV = "NANOBOT_IDENTITY_CENSUS_DOOR_KEY_FILE"
+IDENTITY_DOOR_TIMEOUT_S = 5.0
 
 _MAX_SESSION_KEY_CHARS = 512
 _MAX_HANDLE_CHARS = 16
@@ -192,7 +198,14 @@ class SessionHandleResolver:
         session metadata is written. CensusUnavailable (absent, unreadable,
         malformed) means no allocation at all — the session stays unnamed
         rather than get a name nobody checked.
+
+        On a shore with no census of its own (the pod), IDENTITY_DOOR_ENV names
+        the canonical reservation door and the reservation is taken there.
         """
+        import os
+
+        if os.environ.get(IDENTITY_DOOR_ENV, "").strip():
+            return self._allocate_via_door(used, session_key)
         sessions_dir = getattr(self._sessions, "sessions_dir", None)
         path = identity_census.census_path(sessions_dir)
         try:
@@ -212,6 +225,66 @@ class SessionHandleResolver:
             ):
                 return name
             held.add(name)
+        return None
+
+    def _allocate_via_door(self, used: set[str], session_key: str) -> str | None:
+        """Reserve a candidate through the canonical reservation door (#1190, pod side).
+
+        The door is the only place the reservation is taken; this shore holds no
+        census copy. ANY failure — key missing, door unreachable, non-200, a body
+        without `reserved` — returns None: the session stays unnamed. There is no
+        local fallback (a guess is what this whole gate exists to stop).
+        """
+        import json as _json
+        import os
+        import urllib.request
+        from pathlib import Path as _Path
+
+        url = os.environ.get(IDENTITY_DOOR_ENV, "").strip()
+        key_file = os.environ.get(IDENTITY_DOOR_KEY_ENV, "").strip()
+        try:
+            key = (
+                _Path(key_file).expanduser().read_text(encoding="utf-8").strip()
+                if key_file
+                else ""
+            )
+        except OSError as exc:
+            logger.warning("session handle allocation refused: identity door key unreadable (%s)", exc)
+            return None
+        if not key:
+            logger.warning("session handle allocation refused: identity door key missing")
+            return None
+        for name in _iter_candidate_names():
+            if name in used or name in _BLOCKED_NAMES:
+                continue
+            payload = _json.dumps(
+                {"name": name, "session_key": session_key, "shore": "pod"}
+            ).encode("utf-8")
+            req = urllib.request.Request(url, data=payload, method="POST")
+            req.add_header("Content-Type", "application/json")
+            req.add_header("X-Door-Key", key)
+            try:
+                with urllib.request.urlopen(req, timeout=IDENTITY_DOOR_TIMEOUT_S) as resp:
+                    answer = _json.loads(resp.read() or b"{}")
+            except Exception as exc:  # unreachable / non-200 / malformed
+                logger.warning(
+                    "session handle allocation refused: identity door failed (%s: %s); "
+                    "session stays unnamed",
+                    type(exc).__name__, exc,
+                )
+                return None
+            if not isinstance(answer, dict):
+                logger.warning("session handle allocation refused: identity door answered non-object")
+                return None
+            if answer.get("reserved") is True:
+                return name
+            if answer.get("reserved") is False:
+                used.add(name)  # held by another bearer: next candidate
+                continue
+            logger.warning(
+                "session handle allocation refused: identity door answered without a 'reserved' field"
+            )
+            return None
         return None
 
     def _ensure_all(self) -> dict[str, SessionHandle]:
