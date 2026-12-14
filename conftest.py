@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import ssl
 import sys
@@ -45,6 +46,22 @@ def _isolate_sessions_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> I
     monkeypatch.setattr(
         "nanobot.session.manager.get_legacy_sessions_dir",
         lambda: legacy_root,
+    )
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_identity_census(tmp_path: Path) -> Iterator[None]:
+    """Seed an EMPTY identity census beside the redirected sessions root (#1190).
+
+    The handle allocator now fails closed without a census. Tests that allocate
+    get an empty one in the same runtime-root the sessions fixture uses; a test
+    that wants a name refused writes it into `census_path(sessions_dir)`.
+    """
+    sessions_root = tmp_path.parent / f"{tmp_path.name}-runtime-root" / "sessions"
+    sessions_root.mkdir(parents=True, exist_ok=True)
+    (sessions_root / "identity-census.json").write_text(
+        json.dumps({"version": 1, "revision": 0, "names": {}}), encoding="utf-8"
     )
     yield
 

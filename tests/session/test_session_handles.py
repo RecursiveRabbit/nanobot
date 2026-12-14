@@ -77,6 +77,10 @@ def test_existing_handles_do_not_change_when_a_session_is_added(tmp_path: Path) 
 def test_allocating_handle_does_not_populate_session_cache(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     sessions_root = tmp_path / "sessions"
+    sessions_root.mkdir(parents=True, exist_ok=True)
+    (sessions_root / "identity-census.json").write_text(
+        '{"version": 1, "revision": 0, "names": {}}', encoding="utf-8"
+    )
     writer = SessionManager(workspace, sessions_root=sessions_root)
     _persist(writer, "websocket:shared")
     resolver_manager = SessionManager(workspace, sessions_root=sessions_root)
@@ -89,7 +93,10 @@ def test_allocating_handle_does_not_populate_session_cache(tmp_path: Path) -> No
     assert resolver_manager.get_cached("websocket:shared") is None
 
 
-def test_deleted_handle_is_reused(tmp_path: Path) -> None:
+def test_deleted_handle_is_not_reused(tmp_path: Path) -> None:
+    """#1190: the census keeps a name after its session is gone. A deleted
+    session's handle is history, not a spare — the next session gets a new one
+    and resolving the old name finds nobody."""
     manager = SessionManager(tmp_path)
     _persist(manager, "websocket:first")
     _persist(manager, "websocket:second")
@@ -101,10 +108,8 @@ def test_deleted_handle_is_reused(tmp_path: Path) -> None:
 
     handles = _by_key(manager)
     assert "websocket:first" not in handles
-    assert handles["websocket:third"] == first_name
-    reused = resolver.resolve(f"@{first_name}")
-    assert reused is not None
-    assert reused.session_key == "websocket:third"
+    assert handles["websocket:third"] != first_name
+    assert resolver.resolve(f"@{first_name}") is None
 
 
 def test_concurrent_resolvers_do_not_allocate_duplicate_handles(tmp_path: Path) -> None:

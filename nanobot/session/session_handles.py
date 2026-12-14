@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import re
 import secrets
 from dataclasses import dataclass
-from typing import Any, TypedDict, cast
+from typing import Any, Iterator, TypedDict, cast
 
+from nanobot.session import identity_census
 from nanobot.session.manager import SessionManager
+
+logger = logging.getLogger(__name__)
 
 SESSION_HANDLE_METADATA_KEY = "session_handle"
 _DELIVERY_ONLY_METADATA_KEY = "_delivery_only"
@@ -129,15 +133,19 @@ def _candidate_indexes(syllable_count: int):
         yield (start + offset * step) % size
 
 
-def _allocate_name(used: set[str]) -> str:
+def _iter_candidate_names() -> Iterator[str]:
     for syllable_count in _SYLLABLE_COUNTS:
         for index in _candidate_indexes(syllable_count):
             parts = _name_parts_at(syllable_count, index)
             if len(set(parts)) != len(parts):
                 continue
-            name = "".join(parts)
-            if name not in used and name not in _BLOCKED_NAMES:
-                return name
+            yield "".join(parts)
+
+
+def _allocate_name(used: set[str]) -> str:
+    for name in _iter_candidate_names():
+        if name not in used and name not in _BLOCKED_NAMES:
+            return name
     while True:
         name = "".join(secrets.choice(_ALPHABET) for _ in range(12))
         if name not in used and name not in _BLOCKED_NAMES:
@@ -176,6 +184,35 @@ class SessionHandleResolver:
             return False
         messages = payload.get("messages") or []
         return _is_delivery_only_session(messages)
+
+    def _allocate_reserved(self, used: set[str], session_key: str) -> str | None:
+        """Pick a name no shore has ever held and RESERVE it in the census first.
+
+        Ticket #1190: the name is reserved in the canonical census BEFORE the
+        session metadata is written. CensusUnavailable (absent, unreadable,
+        malformed) means no allocation at all — the session stays unnamed
+        rather than get a name nobody checked.
+        """
+        sessions_dir = getattr(self._sessions, "sessions_dir", None)
+        path = identity_census.census_path(sessions_dir)
+        try:
+            census = identity_census.load(path)
+        except identity_census.CensusUnavailable as exc:
+            logger.warning(
+                "session handle allocation refused: %s (census is the gate; no guess)",
+                exc,
+            )
+            return None
+        held = identity_census.held_names(census)
+        for name in _iter_candidate_names():
+            if name in used or name in held or name in _BLOCKED_NAMES:
+                continue
+            if identity_census.reserve(
+                path, name, session_key=session_key, source="allocator"
+            ):
+                return name
+            held.add(name)
+        return None
 
     def _ensure_all(self) -> dict[str, SessionHandle]:
         with self._sessions.locked_session_files():
@@ -240,7 +277,9 @@ class SessionHandleResolver:
                         fsync=True,
                     )
                     continue
-                name = _allocate_name(used)
+                name = self._allocate_reserved(used, key)
+                if not name:
+                    continue
                 if not self._sessions.update_session_metadata(
                     key,
                     {SESSION_HANDLE_METADATA_KEY: name},

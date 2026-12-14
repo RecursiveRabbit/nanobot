@@ -354,7 +354,10 @@ async def test_reverse_message_cancels_the_pending_reply_timeout(
 
 
 @pytest.mark.asyncio
-async def test_reply_follows_a_recycled_handle(tmp_path: Path) -> None:
+async def test_a_deleted_handle_is_not_recycled_and_a_reply_to_it_refuses(tmp_path: Path) -> None:
+    """#1190: the census keeps a deleted handle as history, so the replacement
+    session gets a NEW name; a reply addressed to the old @name finds no
+    session and is refused rather than delivered to a stranger."""
     sessions = SessionManager(tmp_path)
     _persist(sessions, "websocket:source", "websocket:target")
     bus = MessageBus()
@@ -372,7 +375,7 @@ async def test_reply_follows_a_recycled_handle(tmp_path: Path) -> None:
     assert sessions.delete_session(source.session_key)
     _persist(sessions, "websocket:replacement")
     replacement = _handle(sessions, "websocket:replacement")
-    assert replacement.name == source.name
+    assert replacement.name != source.name
 
     with request_context(RequestContext(
         channel="system",
@@ -385,11 +388,7 @@ async def test_reply_follows_a_recycled_handle(tmp_path: Path) -> None:
             content="Answer",
             expect_reply=False,
         )
-
-    assert result.startswith(f"Queued for {source.name} — message ")
-    assert "arrival has not been observed" in result
-    reply = await bus.consume_inbound()
-    assert reply.chat_id == replacement.session_key
+    assert "was not found" in result
 
 
 # ---------------------------------------------------------------------------
