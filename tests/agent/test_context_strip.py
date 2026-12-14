@@ -452,3 +452,37 @@ class TestStripLedgerResetOnFold:
         }
         assert reset_strip_ledger(metadata, reason="goodnight-fold") is False
         assert "last_reset_at" not in metadata[CONTEXT_STRIP_METADATA_KEY]
+
+
+async def test_strip_ages_out_reasoning_before_the_current_turn(tmp_path):
+    """Evans 2026-12-14: reasoning text kept in the transcript was 23-35% of a
+    full window on 2026-12-14. The strip blanks reasoning_content on assistants
+    BEFORE the last user message — the turn in flight keeps its own chain (the
+    provider backfills "" for anything missing it)."""
+    loop = _make_loop(tmp_path)
+    session = Session(
+        key="websocket:test",
+        messages=[
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "", "reasoning_content": "old thinking",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "read_file", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": "body"},
+            {"role": "assistant", "content": "done", "reasoning_content": "still old"},
+            {"role": "user", "content": "second"},
+            {"role": "assistant", "content": "", "reasoning_content": "current chain",
+             "tool_calls": [{"id": "c2", "type": "function",
+                             "function": {"name": "read_file", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c2", "name": "read_file", "content": "body2"},
+        ],
+        provider_state=None,
+    )
+    _persist(session, loop)
+
+    outcome = await loop._context_strip_for_turn(session, workspace=tmp_path)
+
+    assert outcome.status == "stripped"
+    assert session.messages[1]["reasoning_content"] == ""
+    assert session.messages[3]["reasoning_content"] == ""
+    assert session.messages[5]["reasoning_content"] == "current chain"
+    assert "reasoning block(s) aged out" in (outcome.reason or "")

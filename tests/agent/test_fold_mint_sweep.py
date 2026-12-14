@@ -258,3 +258,34 @@ def test_missing_template_falls_back_to_compact(rig):
     assert len(deliveries) == 1
     assert deliveries[0]["content"] == "/compact"
     assert not (rig["workspace"] / "batons" / "orphan_baton.json").exists()
+
+
+def test_a_baton_over_150kb_gets_the_size_sentence_in_the_fold_prompt(rig):
+    """Evans 2026-12-14: any agent whose baton is over 150 KB gets one sentence
+    appended to its fold prompt — the words are Evans', verbatim."""
+    _write_session(rig["sess_dir"], "websocket:fatbaton", handle="fatty")
+    baton = rig["workspace"] / "batons" / "fatty_baton.json"
+    baton.write_text(json.dumps({"pad": "x" * (160 * 1024)}))
+    result = rig["run"]()
+    assert result.returncode == 0, result.stderr
+    deliveries = _deliveries(rig["trig_dir"])
+    assert len(deliveries) == 1
+    content = deliveries[0]["content"]
+    assert content.startswith(REAL_FOLD_PROMPT)
+    assert content.endswith(
+        "Your baton is getting large, it's going to start interfering with your "
+        "ability to do your job, you cannot keep everything there, your baton is a "
+        "work document, not an archive."
+    )
+
+
+def test_a_baton_under_150kb_gets_the_plain_fold_prompt(rig):
+    """Control: a small baton gets the fold prompt exactly, no sentence."""
+    _write_session(rig["sess_dir"], "websocket:slimbaton", handle="slim")
+    baton = rig["workspace"] / "batons" / "slim_baton.json"
+    baton.write_text(json.dumps({"pad": "x" * 1024}))
+    result = rig["run"]()
+    assert result.returncode == 0, result.stderr
+    deliveries = _deliveries(rig["trig_dir"])
+    assert len(deliveries) == 1
+    assert deliveries[0]["content"] == REAL_FOLD_PROMPT

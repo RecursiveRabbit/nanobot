@@ -996,6 +996,25 @@ class AgentLoop:
             for message in targets:
                 message["content"] = CONTEXT_STRIP_PLACEHOLDER
                 stripped += 1
+            # AGE OUT REASONING (Evans 2026-12-14). Thinking text kept in the
+            # transcript was the next-largest block after tool results (23-35%
+            # of a full window on 2026-12-14). Blank it on assistants BEFORE the
+            # last user message — the turn in flight keeps its own chain — and
+            # DeepSeek accepts "" for a turn with no thinking (the provider
+            # backfills reasoning_content="" for anything missing it).
+            last_user = -1
+            for i, message in enumerate(session.messages):
+                if message.get("role") == "user":
+                    last_user = i
+            reasoning_aged = 0
+            for i, message in enumerate(session.messages):
+                if (
+                    i < last_user
+                    and message.get("role") == "assistant"
+                    and message.get("reasoning_content")
+                ):
+                    message["reasoning_content"] = ""
+                    reasoning_aged += 1
             meta["last_preservation"] = sibling.name
             meta.update(
                 count=count + 1,
@@ -1008,13 +1027,14 @@ class AgentLoop:
             session.provider_state = None
             self.sessions.save(session)
             logger.info(
-                "Context strip for {}: {} tool result(s) stripped",
-                session.key, stripped,
+                "Context strip for {}: {} tool result(s) stripped; {} reasoning block(s) aged out",
+                session.key, stripped, reasoning_aged,
             )
             return ContextStripOutcome(
                 status="stripped",
                 history=session.get_history(),
-                reason=f"{stripped} tool result(s) stripped",
+                reason=f"{stripped} tool result(s) stripped"
+                + (f"; {reasoning_aged} reasoning block(s) aged out" if reasoning_aged else ""),
             )
 
     async def _execute_compaction_tools(
