@@ -19,9 +19,12 @@ from nanobot.webui.session_list_index import list_webui_sessions
 from nanobot.webui.transcript import (
     build_webui_thread_response,
     normalize_session_mentions_metadata,
+    read_transcript_lines,
 )
 
 _VISIBLE_ROLES = {"user", "assistant"}
+_QUERY_TEXT_EVENTS = {"user", "message", "delta", "stream_end"}
+_NON_ANSWER_MESSAGE_KINDS = {"tool_hint", "progress", "reasoning"}
 
 
 class SessionMention(TypedDict):
@@ -87,6 +90,35 @@ def _visible_messages(raw_messages: object) -> list[SessionMessage]:
     return visible
 
 
+def _transcript_contains_query(
+    lines: list[dict[str, Any]],
+    needle: str,
+) -> bool:
+    """Conservatively find visible text before paying for a UI-thread replay.
+
+    Text is joined across records so a query split over streamed deltas remains
+    findable. A cross-message false positive only causes a replay; the exact
+    visible-message filter below still decides whether the session is a match.
+    """
+    if not needle:
+        return True
+    tail = ""
+    for record in lines:
+        event = record.get("event")
+        if event not in _QUERY_TEXT_EVENTS:
+            continue
+        if event == "message" and record.get("kind") in _NON_ANSWER_MESSAGE_KINDS:
+            continue
+        text = record.get("text")
+        if not isinstance(text, str) or not text:
+            continue
+        combined = tail + text
+        if needle in combined.casefold():
+            return True
+        tail = combined[-(len(needle) - 1) :] if len(needle) > 1 else ""
+    return False
+
+
 def _text(value: object) -> str:
     return value.strip()[:160] if isinstance(value, str) else ""
 
@@ -138,6 +170,28 @@ class WebuiSessionAccess:
             return _visible_messages(thread.get("messages"))
         return _visible_messages(load_session_messages())
 
+    def _search_messages(self, session_key: str, needle: str) -> list[SessionMessage]:
+        # The session store can supply missing user events or an incomplete-turn
+        # recovery during replay. Include it in the candidate check, but never
+        # substitute its compacted working set for the full display transcript.
+        payload = self._sessions.read_session_file(session_key)
+        raw_messages = payload.get("messages") if payload is not None else None
+        stored_matches = any(
+            needle in message["content"].casefold()
+            for message in _visible_messages(raw_messages)
+        )
+        transcript_matches = _transcript_contains_query(
+            read_transcript_lines(session_key),
+            needle,
+        )
+        if not stored_matches and not transcript_matches:
+            return []
+        return [
+            message
+            for message in self._messages(session_key)
+            if needle in message["content"].casefold()
+        ]
+
     def search(
         self,
         query: str,
@@ -179,11 +233,7 @@ class WebuiSessionAccess:
             if needed <= 0:
                 break
             key = cast(str, row["key"])
-            matches = [
-                message
-                for message in self._messages(key)
-                if needle in message["content"].casefold()
-            ]
+            matches = self._search_messages(key, needle)[-2:]
             if not matches:
                 continue
             updated = row.get("updated_at")
@@ -191,7 +241,7 @@ class WebuiSessionAccess:
                 "session_key": key,
                 "title": _row_title(row),
                 "updated_at": updated if isinstance(updated, str) else None,
-                "messages": matches[-2:],
+                "messages": matches,
             }))
             needed -= 1
         return [item[1] for item in ranked[:limit]]

@@ -8,6 +8,7 @@ from datetime import datetime
 
 import pytest
 
+import nanobot.webui.session_access as session_access
 from nanobot.agent.tools.context import RequestContext, request_context
 from nanobot.agent.tools.loader import ToolLoader
 from nanobot.agent.tools.registry import ToolRegistry
@@ -104,6 +105,95 @@ async def test_search_sessions_reads_the_full_webui_transcript_after_compaction(
     assert [row["session_key"] for row in result["results"]] == ["websocket:history"]
     assert result["results"][0]["excerpts"][0]["content"] == (
         "decision only in the old transcript"
+    )
+
+
+@pytest.mark.asyncio
+async def test_search_sessions_replays_only_raw_query_candidates(tmp_path, monkeypatch):
+    webui_dir = tmp_path / "webui"
+    monkeypatch.setattr("nanobot.webui.transcript.get_webui_dir", lambda: webui_dir)
+    monkeypatch.setattr("nanobot.webui.session_list_index.get_webui_dir", lambda: webui_dir)
+    manager = SessionManager(tmp_path)
+    for key, title, text in (
+        ("websocket:miss", "A large non-match", "ordinary history"),
+        ("websocket:hit", "A large match", "the needle is here"),
+    ):
+        _save_session(
+            manager,
+            key,
+            title=title,
+            messages=[{"role": "user", "content": text}],
+        )
+        append_transcript_object(key, {"event": "user", "text": text})
+
+    replayed: list[str] = []
+    real_build = session_access.build_webui_thread_response
+
+    def count_replays(session_key: str, **kwargs):
+        replayed.append(session_key)
+        return real_build(session_key, **kwargs)
+
+    monkeypatch.setattr(session_access, "build_webui_thread_response", count_replays)
+    with _webui_request():
+        result = _decode(await SearchSessionsTool(manager).execute(query="needle"))
+
+    assert replayed == ["websocket:hit"]
+    assert [row["session_key"] for row in result["results"]] == ["websocket:hit"]
+
+
+@pytest.mark.asyncio
+async def test_search_sessions_candidate_scan_spans_streamed_deltas(tmp_path, monkeypatch):
+    webui_dir = tmp_path / "webui"
+    monkeypatch.setattr("nanobot.webui.transcript.get_webui_dir", lambda: webui_dir)
+    monkeypatch.setattr("nanobot.webui.session_list_index.get_webui_dir", lambda: webui_dir)
+    manager = SessionManager(tmp_path)
+    _save_session(
+        manager,
+        "websocket:streamed",
+        title="Streamed",
+        messages=[{"role": "assistant", "content": "retained suffix"}],
+    )
+    for event in (
+        {"event": "user", "text": "show me"},
+        {"event": "delta", "text": "a split nee"},
+        {"event": "delta", "text": "dle here"},
+        {"event": "turn_end"},
+    ):
+        append_transcript_object("websocket:streamed", event)
+
+    with _webui_request():
+        result = _decode(await SearchSessionsTool(manager).execute(query="split needle"))
+
+    assert [row["session_key"] for row in result["results"]] == ["websocket:streamed"]
+    assert result["results"][0]["excerpts"][0]["content"] == "a split needle here"
+
+
+@pytest.mark.asyncio
+async def test_search_sessions_candidate_scan_includes_backfill_source(tmp_path, monkeypatch):
+    webui_dir = tmp_path / "webui"
+    monkeypatch.setattr("nanobot.webui.transcript.get_webui_dir", lambda: webui_dir)
+    monkeypatch.setattr("nanobot.webui.session_list_index.get_webui_dir", lambda: webui_dir)
+    manager = SessionManager(tmp_path)
+    _save_session(
+        manager,
+        "websocket:backfill",
+        title="Backfill",
+        messages=[
+            {"role": "user", "content": "a question missing from the display tape"},
+            {"role": "assistant", "content": "the answer"},
+        ],
+    )
+    append_transcript_object("websocket:backfill", {
+        "event": "message",
+        "text": "the answer",
+    })
+
+    with _webui_request():
+        result = _decode(await SearchSessionsTool(manager).execute(query="missing from"))
+
+    assert [row["session_key"] for row in result["results"]] == ["websocket:backfill"]
+    assert result["results"][0]["excerpts"][0]["content"] == (
+        "a question missing from the display tape"
     )
 
 
